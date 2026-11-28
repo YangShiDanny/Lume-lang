@@ -23,11 +23,47 @@ MIRROR='https://mirrors.tuna.tsinghua.edu.cn/llvm-apt/noble/pool/main/l/llvm-too
 LIBDIR="$BASE/mlir-root/usr/lib/llvm-23/lib"
 mkdir -p "$BASE/mlir-root"
 cd "$BASE"
-for pkg in libmlir-23 libmlir-23-dev mlir-23-tools; do
+for pkg in libllvm23 libmlir-23 libmlir-23-dev mlir-23-tools; do
     [ -s "$pkg.deb" ] || curl -fLs --retry 3 -o "$pkg.deb" "$MIRROR/${pkg}_${VER}_amd64.deb"
     [ -d "extract-$pkg" ] || mkdir -p "extract-$pkg"
     ( cd "extract-$pkg" && ar x "../$pkg.deb" && bsdtar -xf data.tar.zst -C ../mlir-root 2>/dev/null ) || true
 done
+
+# libllvm23 把 .so 放在 usr/lib/x86_64-linux-gnu，而 libMLIR.so 的 RUNPATH 指向 llvm-23/lib。
+# 这里补一个符号链接，避免 Java dlopen 误取系统 LLVM（Arch 的 LLVM 不带 M68k target）。
+mkdir -p "$LIBDIR"
+for f in "$BASE"/mlir-root/usr/lib/*/libLLVM.so.*; do
+    [ -e "$f" ] || continue
+    ln -sf "$f" "$LIBDIR/$(basename "$f")"
+done
+[ -e "$LIBDIR/libLLVM.so" ] || {
+    target=$(find "$LIBDIR" -maxdepth 1 -name 'libLLVM.so.*' | head -1)
+    [ -n "$target" ] && ln -sf "$target" "$LIBDIR/libLLVM.so"
+}
+
+# apt 版 libLLVM 还依赖 Ubuntu 的 libedit/libz3/libxml2/libicu；Arch 系统中的同名库
+# soname 不同，dlopen 会失败。从 USTC Ubuntu 镜像补齐并链接到同一个 RUNPATH。
+ensure_ubuntu_dep() {
+    name="$1"; url="$2"; pattern="$3"
+    [ -s "$BASE/$name.deb" ] || curl -fLs --retry 3 -o "$BASE/$name.deb" "$url"
+    mkdir -p "$BASE/extract-$name"
+    ( cd "$BASE/extract-$name" && ar x "../$name.deb" && bsdtar -xf data.tar.zst -C ../mlir-root 2>/dev/null ) || true
+    for f in $(find "$BASE/mlir-root/usr/lib" -name "$pattern" 2>/dev/null); do
+        ln -sf "$f" "$LIBDIR/$(basename "$f")"
+    done
+}
+ensure_ubuntu_dep libedit2 \
+  'https://mirrors.ustc.edu.cn/ubuntu/pool/main/libe/libedit/libedit2_3.1-20230828-1build1_amd64.deb' \
+  'libedit.so.2'
+ensure_ubuntu_dep libz3-4 \
+  'https://mirrors.ustc.edu.cn/ubuntu/pool/universe/z/z3/libz3-4_4.13.3-1build1_amd64.deb' \
+  'libz3.so.4'
+ensure_ubuntu_dep libxml2 \
+  'https://mirrors.ustc.edu.cn/ubuntu/pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3_amd64.deb' \
+  'libxml2.so.2'
+ensure_ubuntu_dep libicu74 \
+  'https://mirrors.ustc.edu.cn/ubuntu/pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb' \
+  'libicu*.so.74'
 
 # 3. 把 C API 静态库链成单个 .so，供 Kotlin 通过 Panama FFI 直接调用。
 #    这里只做链接，不编写任何 C/C++ 源码。
@@ -44,7 +80,7 @@ if [ -f "$LIBDIR/libMLIRCAPIIR.a" ] && [ ! -s "$CAPI" ]; then
         libMLIRExecutionEngine.a libMLIRExecutionEngineUtils.a \
         -Wl,--no-whole-archive \
         -L"$LIBDIR" -lMLIR -lLLVM \
-        -Wl,-rpath,"$LIBDIR" -Wl,--allow-shlib-undefined )
+        -Wl,--disable-new-dtags -Wl,-rpath,"$LIBDIR" -Wl,--allow-shlib-undefined )
 fi
 
 # 4. Zig 原生运行时（FFI / 数学 / 日志 / GPU 探测）。走 Arch USTC 镜像，无需 root。

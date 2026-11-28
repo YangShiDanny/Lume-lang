@@ -9,6 +9,7 @@ Lume 本体使用 [MIT License](LICENSE)。下面这些依赖会被 vendored、�
 | LLVM / MLIR | 23.1.5 | Apache License 2.0 WITH LLVM-exception | CI 下载官方预编译包，链接 MLIR C API 与 ExecutionEngine | https://github.com/llvm/llvm-project/blob/main/LICENSE.TXT |
 | Zig 标准库 | 0.17.1 | MIT | 编译 `core/native/lume_rt.zig` 时静态编入 | https://github.com/ziglang/zig/blob/master/LICENSE |
 | libffi | 系统/CI 安装 | MIT | `lume_ffi_*` 的动态函数调用后端，静态发布时链接其 `.a` | https://github.com/libffi/libffi/blob/master/LICENSE |
+| libm / libc | 目标系统（glibc / musl / macOS libSystem / Windows UCRT） | glibc: LGPL-2.1-or-later；musl: MIT；libSystem/UCRT: 系统组件 | 数学热路径（sin/cos/exp/log/sqrt/pow）直接调用系统 libm，运行时基础 API 依赖 libc；**动态链接，不随 Lume 发布包分发** | glibc: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html ；musl: https://musl.libc.org/ |
 
 ## 关于 StringZilla 的许可证
 
@@ -28,4 +29,12 @@ CI 产出的压缩包会同时包含：
 - `THIRD_PARTY_NOTICES.md`
 - `licenses/`（第三方完整许可证）
 
-`libm` / `libc` 由目标系统提供，不随 Lume 发布包分发。
+## 关于 libm / libc
+
+Lume 不打包也不静态链接 `libm` / `libc`：这两个库由目标操作系统提供，Lume 只是在运行时动态链接它们。
+因此发布包中不含其二进制或许可文本，也不构成对 Lume 发行版的再分发义务。需要注意：
+
+- 数学热路径（exact 档）直接调用系统 libm，不经 `ffi_call`，因此链接的是系统库而非 vendored 实现。
+- 在 glibc 平台上 libc/libm 是 LGPL-2.1-or-later；动态链接不构成对 Lume 自身许可的传染，
+  Lume 本体仍是 MIT。若未来改为静态链接 musl/libc，需要重新评估该行的许可义务。
+- Windows 上对应组件是 UCRT，macOS 上是 libSystem，同样由系统提供。

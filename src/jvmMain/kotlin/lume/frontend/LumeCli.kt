@@ -3,6 +3,19 @@ package lume.frontend
 import java.io.File
 import kotlin.system.exitProcess
 
+private fun jsonString(value: String): String = buildString {
+    append('"')
+    for (c in value) when (c) {
+        '"' -> append("\\\"")
+        '\\' -> append("\\\\")
+        '\n' -> append("\\n")
+        '\r' -> append("\\r")
+        '\t' -> append("\\t")
+        else -> if (c < ' ') append("\\u%04x".format(c.code)) else append(c)
+    }
+    append('"')
+}
+
 /** LumeC 开发版 CLI：走完整生命周期，最终把入口函数返回值写到 stdout。 */
 fun main(args: Array<String>) {
     if (args.isEmpty() || args[0] in setOf("-h", "--help")) {
@@ -16,6 +29,7 @@ fun main(args: Array<String>) {
               --mlir-lib <so>  liblume-mlir-capi.so 路径
               --rt-lib <so>    liblume_rt.so 路径（Zig 原生运行时）
               --runtime-info   打印 FFI/GPU/数学/日志运行时信息后退出
+              --json           与 --runtime-info 配合，输出单行 JSON（便于 CI 断言）
             """.trimIndent()
         )
         exitProcess(2)
@@ -66,17 +80,51 @@ fun main(args: Array<String>) {
             rt.start()
             if ("--runtime-info" in args) {
                 val backends = rt.gpuBackends()
-                println("Zig runtime : $rtLib")
-                println("GPU search  : cuda -> oneapi -> vulkan")
-                println("GPU found   : ${if (backends.isEmpty()) "none" else backends.joinToString { it.label }}")
-                println("GPU active  : ${rt.gpuActive().label}")
-                println("math.sin    : ${rt.math("sin", 0.5)}")
-                println("math.exp    : ${rt.math("exp", 1.0)}")
-                println("stringzilla : ${rt.stringVersion()} (caps=0x${rt.stringCaps().toString(16)})")
-                val hay = "hello lume"
-                val needle = "lume"
-                println("str.find    : ${rt.find(hay, needle)}  str.count=${rt.count("aaa", "aa")}  utf8=${rt.utf8Count("你好")}")
-                println("last error  : ${rt.lastError()}")
+                val active = rt.gpuActive().label
+                val found = if (backends.isEmpty()) "none" else backends.joinToString { it.label }
+                val szVersion = rt.stringVersion()
+                val szCaps = rt.stringCaps()
+                val sin05 = rt.math("sin", 0.5)
+                val exp1 = rt.math("exp", 1.0)
+                val find = rt.find("hello lume", "lume")
+                val count = rt.count("aaa", "aa")
+                val utf8 = rt.utf8Count("你好")
+                if ("--json" in args) {
+                    println(
+                        buildString {
+                            append('{')
+                            append("\"rt_version\":\"0.1.0\",")
+                            append("\"abi_version\":").append(rt.abiVersion).append(',')
+                            append("\"ffi\":\"libffi\",")
+                            append("\"math\":\"libm\",")
+                            append("\"gpu_search\":[\"cuda\",\"oneapi\",\"vulkan\"],")
+                            append("\"gpu_found\":").append(jsonString(found)).append(',')
+                            append("\"gpu_active\":").append(jsonString(active)).append(',')
+                            append("\"stringzilla\":").append(jsonString(szVersion)).append(',')
+                            append("\"stringzilla_caps\":\"0x").append(szCaps.toString(16)).append("\",")
+                            append("\"math_sin_0_5\":").append(sin05).append(',')
+                            append("\"math_exp_1\":").append(exp1).append(',')
+                            append("\"str_find\":").append(find).append(',')
+                            append("\"str_count\":").append(count).append(',')
+                            append("\"str_utf8_count\":").append(utf8).append(',')
+                            append("\"log_dropped\":").append(rt.droppedLogs()).append(',')
+                            append("\"last_error\":").append(jsonString(rt.lastError()))
+                            append('}')
+                        }
+                    )
+                } else {
+                    println("Zig runtime : $rtLib")
+                    println("ABI version : ${rt.abiVersion}")
+                    println("GPU search  : cuda -> oneapi -> vulkan")
+                    println("GPU found   : $found")
+                    println("GPU active  : $active")
+                    println("math.sin    : $sin05")
+                    println("math.exp    : $exp1")
+                    println("stringzilla : $szVersion (caps=0x${szCaps.toString(16)})")
+                    println("str.find    : $find  str.count=$count  utf8=$utf8")
+                    println("log.dropped : ${rt.droppedLogs()}")
+                    println("last error  : ${rt.lastError()}")
+                }
                 return
             }
             val result = pipeline.compile(source, entry, outDir, rt)
@@ -95,6 +143,7 @@ fun main(args: Array<String>) {
         exitProcess(1)
     } catch (e: Exception) {
         System.err.println("编译失败: ${e.message}")
+        if (System.getenv("LUME_DEBUG") != null) e.printStackTrace()
         exitProcess(1)
     }
 }

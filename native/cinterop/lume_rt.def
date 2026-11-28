@@ -1,0 +1,3 @@
+package = lume.rtnative
+headers = lume_rt.h
+includeDirs = .

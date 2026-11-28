@@ -1,0 +1,126 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            native_task: linkReleaseExecutableLinuxX64
+            exe_glob: build/bin/linuxX64/releaseExecutable/*
+          - name: macos-arm64
+            os: macos-latest
+            native_task: linkReleaseExecutableMacosArm64
+            exe_glob: build/bin/macosArm64/releaseExecutable/*
+          - name: windows-x64
+            os: windows-latest
+            native_task: linkReleaseExecutableMingwX64
+            exe_glob: build/bin/mingwX64/releaseExecutable/*
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache downloaded toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/WorkBuddy/tmp/LumeLang
+          key: lume-tools-${{ matrix.name }}-${{ hashFiles('tools/build-native-libs.sh', 'tools/build-native-libs.ps1') }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install system dependencies (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libffi-dev build-essential bsdtar
+
+      - name: Prepare MLIR CAPI static libs (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        # 官方 LLVM tarball 不含 libMLIRCAPI*.a；该脚本从清华 apt 镜像取
+        # libmlir-23-dev 并补齐 Ubuntu 运行依赖，供 build-native-libs.sh 复用。
+        shell: bash
+        run: bash tools/fetch-mlir-capi.sh
+
+      - name: Install system dependencies (macOS)
+        if: matrix.os == 'macos-latest'
+        run: brew install libffi
+
+      - name: Install MSYS2 toolchain (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libffi
+            mingw-w64-ucrt-x86_64-zig
+
+      - name: Build native libraries (Linux/macOS)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: bash tools/build-native-libs.sh
+
+      - name: Build native libraries (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;C:\msys64\usr\bin;$env:PATH"
+          $env:LUME_NATIVE_LIB_DIR = "$env:GITHUB_WORKSPACE\build\native"
+          .\tools\build-native-libs.ps1
+
+      - name: Build jar
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        env:
+          LUME_NATIVE_LIB_DIR: ${{ github.workspace }}/build/native
+        run: gradle --no-daemon jvmJar --console=plain
+
+      - name: Build jar (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          LUME_NATIVE_LIB_DIR: ${{ github.workspace }}\build\native
+        run: gradle.bat --no-daemon jvmJar --console=plain
+
+      - name: Build native executable
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        env:
+          LUME_NATIVE_LIB_DIR: ${{ github.workspace }}/build/native
+        run: gradle --no-daemon ${{ matrix.native_task }} --console=plain
+
+      - name: Build native executable (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          LUME_NATIVE_LIB_DIR: ${{ github.workspace }}\build\native
+        run: gradle.bat --no-daemon ${{ matrix.native_task }} --console=plain
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lume-${{ matrix.name }}
+          path: |
+            build/libs/*.jar
+            ${{ matrix.exe_glob }}
+            build/native/*
+            build/native/licenses/*
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+            licenses/*
+          if-no-files-found: error

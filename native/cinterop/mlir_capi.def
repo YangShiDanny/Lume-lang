@@ -1,0 +1,3 @@
+package = lume.mlirnative
+headers = lume_mlir_capi.h
+includeDirs = ../../ffi/headers

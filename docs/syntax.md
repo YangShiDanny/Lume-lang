@@ -419,6 +419,8 @@ answer = () -> (r: i64) !gpu:
 - `gpu` 前缀只能作用于具名函数调用；kernel 参数最多 4 个标量（f32/f64 按位传入 i64）。
 - 调用方必须声明 `!gpu` 效果；语义分析会沿调用链传播并检查，漏标会直接报错。
 - 运行时按 **CUDA → oneAPI → Vulkan** 顺序探测可用库，选中第一个；全部缺失时自动 CPU 回落到同一个 kernel，源码不需要改。
+- 因此 `!gpu` 的语义是**“可能使用 GPU 加速”**，不是“必须在 GPU 上执行”；无可用 GPU 时函数仍会在 CPU 上正常返回，不会因效果标注而报错。
+- `LUME_GPU_DISABLE=all` 可强制关闭探测，用于测试 CPU 回落路径。
 - 不要求构建机或运行机安装 CUDA / oneAPI / Vulkan；没有库时只是没有硬件加速，编译与执行照常。
 
 ### 10.2 FFI 声明
@@ -440,7 +442,9 @@ putchar = (c: i64) -> (r: i64)
 - 数学函数优先复用系统 `libm`（exact 档）与 LLVM 内建（fast / 4 路向量 batch 档），
   Lume 层不做算法重写。
 - 日志采用 zerolog 风格：热路径只做两次 memcpy + 一次 release store 写入 SPSC 环，
-  后台线程格式化后通过 C ABI 回调交给 Kotlin 的 `LumeLogSink`。
+  后台线程格式化后通过 C ABI 回调交给宿主；环满时丢事件并递增 `lume_log_dropped_count()`，生产者绝不阻塞。
+- ABI 版本由 `LUME_RT_ABI_VERSION` / `lume_rt_abi_version()` 校验；JVM 与 Kotlin/Native 启动时都会检查。
+- `--runtime-info --json` 输出单行 JSON；native 版通过 cinterop 直连 C ABI，不使用 Panama。
 - 完整 C ABI 见 `ffi/headers/lume_abi.h`，实现见 `core/native/lume_rt.zig`。
 
 ### 10.4 字符操作（`str.*`）✅

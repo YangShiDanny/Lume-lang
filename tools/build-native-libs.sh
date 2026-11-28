@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# 为 Kotlin/Native 构建 liblume_rt.a 与 liblume-mlir-capi.so/.dylib。
+# Linux/macOS 用；下载统一走 gh-proxy 镜像；无需 root。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BASE="${LUME_BUILD_BASE:-$HOME/WorkBuddy/tmp/LumeLang}"
+OUT="${LUME_NATIVE_LIB_DIR:-$ROOT/build/native}"
+mkdir -p "$BASE" "$OUT" "$BASE/scratch"
+export TMPDIR="$BASE/scratch"
+
+UNAME="$(uname -s)"
+case "$UNAME" in
+  Linux)  PLATFORM=linux;  LLVM_PKG=LLVM-23.1.5-Linux-X64.tar.xz; LLVM_DIR=LLVM-23.1.5-Linux-X64; CAPI_NAME=liblume-mlir-capi.so ;;
+  Darwin) PLATFORM=macos;  LLVM_PKG=LLVM-23.1.5-macOS-ARM64.tar.xz; LLVM_DIR=LLVM-23.1.5-macOS-ARM64; CAPI_NAME=liblume-mlir-capi.dylib ;;
+  *) echo "不支持的平台: $UNAME（Windows 请用 build-native-libs.ps1）" >&2; exit 1 ;;
+esac
+
+LLVM_ROOT="${LUME_LLVM_ROOT:-$BASE/$LLVM_DIR}"
+if [ ! -d "$LLVM_ROOT/lib" ]; then
+  echo "==> 下载官方 LLVM 23.1.5 ($PLATFORM)"
+  curl -fL --retry 3 --connect-timeout 20 \
+    -o "$BASE/$LLVM_PKG" \
+    "https://gh-proxy.com/https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/$LLVM_PKG"
+  tar -xf "$BASE/$LLVM_PKG" -C "$BASE"
+fi
+LIBDIR="$LLVM_ROOT/lib"
+
+if [ -n "${LUME_ZIG:-}" ] && [ -x "$LUME_ZIG" ]; then
+  ZIG="$LUME_ZIG"
+else
+  ZIG="$BASE/zig-root/usr/bin/zig"
+  if [ ! -x "$ZIG" ]; then
+    echo "==> 下载 Zig 0.17.1"
+    case "$PLATFORM" in
+      linux) ZIG_PKG=zig-x86_64-linux-0.17.1.tar.xz ;;
+      macos) ZIG_PKG=zig-aarch64-macos-0.17.1.tar.xz ;;
+    esac
+    curl -fL --retry 3 -o "$BASE/$ZIG_PKG" \
+      "https://gh-proxy.com/https://github.com/ziglang/zig/releases/download/0.17.1/$ZIG_PKG"
+    mkdir -p "$BASE/zig-root"
+    tar -xf "$BASE/$ZIG_PKG" -C "$BASE/zig-root" --strip-components=1
+  fi
+fi
+export ZIG_LIB_DIR="$(dirname "$(dirname "$ZIG")")/lib/zig"
+export PATH="$(dirname "$ZIG"):$PATH"
+
+echo "==> 编译 liblume_rt.a"
+"$ZIG" build-obj -OReleaseFast -fPIC -lc \
+  -femit-bin="$OUT/lume_rt.o" "$ROOT/core/native/lume_rt.zig"
+cc -std=c11 -O2 -g0 -fPIC \
+  -I"$ROOT/core/native/vendor/stringzilla/c" \
+  -I"$ROOT/core/native/vendor/stringzilla/include" \
+  -c "$ROOT/core/native/lume_stringzilla_shim.c" \
+  -o "$OUT/lume_stringzilla_shim.o"
+rm -f "$OUT/liblume_rt.a"
+ar rcs "$OUT/liblume_rt.a" "$OUT/lume_rt.o" "$OUT/lume_stringzilla_shim.o"
+
+echo "==> 编译 $CAPI_NAME"
+# 官方 LLVM release tarball 只有 mlir-opt/mlir-translate 与运行库，不含 libMLIRCAPI*.a。
+# CAPI 静态库来自 libmlir-23-dev（setup-mlir.sh 走清华 apt 镜像下载到 mlir-root）。
+# Linux 上优先用该 apt 库目录；macOS 无 apt 包，沿用官方 tarball（若有）或报错。
+APT_LIBDIR="$BASE/mlir-root/usr/lib/llvm-23/lib"
+if [ "$PLATFORM" = linux ] && \
+   [ -z "$(find "$LIBDIR" -maxdepth 1 -name 'libMLIRCAPI*.a' -print -quit 2>/dev/null)" ] && \
+   [ -n "$(find "$APT_LIBDIR" -maxdepth 1 -name 'libMLIRCAPI*.a' -print -quit 2>/dev/null)" ]; then
+  echo "官方 tarball 无 CAPI 静态库，改用 apt 库目录: $APT_LIBDIR"
+  LIBDIR="$APT_LIBDIR"
+fi
+mapfile -t CAPI_LIBS < <(find "$LIBDIR" -maxdepth 1 \
+  \( -name 'libMLIRCAPI*.a' -o -name 'libMLIRExecutionEngine*.a' \) -print | sort)
+if [ "${#CAPI_LIBS[@]}" -eq 0 ]; then
+  echo "未找到 MLIR C API 静态库: $LIBDIR（Linux 请先运行 tools/setup-mlir.sh 获取 apt 版 libmlir-23-dev）" >&2
+  exit 1
+fi
+CXX="${CXX:-clang++}"
+if [ "$PLATFORM" = linux ]; then
+  "$CXX" -shared -o "$OUT/$CAPI_NAME" \
+    -Wl,--whole-archive "${CAPI_LIBS[@]}" -Wl,--no-whole-archive \
+    -L"$LIBDIR" -lMLIR -lLLVM \
+    -Wl,-rpath,"$LIBDIR" -Wl,--allow-shlib-undefined
+else
+  "$CXX" -dynamiclib -o "$OUT/$CAPI_NAME" \
+    -Wl,-all_load "${CAPI_LIBS[@]}" -Wl,-noall_load \
+    -L"$LIBDIR" -lMLIR -lLLVM \
+    -Wl,-rpath,"$LIBDIR" -undefined dynamic_lookup
+fi
+
+cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$OUT/"
+mkdir -p "$OUT/licenses"
+cp "$ROOT/licenses/"* "$OUT/licenses/"
+
+echo "native libs -> $OUT"
+ls -lh "$OUT" | head -20

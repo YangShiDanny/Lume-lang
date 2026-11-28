@@ -6,9 +6,9 @@ build/
 out/
 *.class
 
-# Kotlin/Native cinterop 生成的绑定
+# Kotlin/Native cinterop 生成的绑定（只忽略构建产物，不忽略 native/cinterop/ 源码定义）
 .kotlin-native/
-cinterop/
+build/**/cinterop/
 
 # Rust 历史实验残留（源码已删除，若本地仍有 target/ 一并忽略）
 target/

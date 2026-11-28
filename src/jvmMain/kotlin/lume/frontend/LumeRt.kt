@@ -194,11 +194,16 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
 
     // ------------------------------------------------------------ 生命周期
 
+    /** start() 校验通过后的实际运行时 ABI 版本，供 --runtime-info 输出。 */
+    var abiVersion: Int = 0
+        private set
+
     fun start() {
         val abi = invoke(rtAbiVersion) as Int
         if (abi != LUME_RT_ABI_VERSION) {
             throw LumeRtException("运行时 ABI 版本不匹配：宿主=$LUME_RT_ABI_VERSION runtime=$abi")
         }
+        abiVersion = abi
         val rc = invoke(rtInit) as Int
         if (rc != 0) throw LumeRtException("lume_rt_init 返回 $rc")
         invoke(logSet, logStub, MemorySegment.NULL)

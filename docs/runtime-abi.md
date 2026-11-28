@@ -1,0 +1,87 @@
+# Lume 原生运行时 ABI 契约（v1）
+
+Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生运行时
+（`core/native/lume_rt.zig`）。本文定义这套 ABI 的**稳定承诺**、**扩展面**与**版本规则**。
+规范头文件是 [`ffi/headers/lume_abi.h`](../ffi/headers/lume_abi.h)；
+`native/cinterop/lume_rt.h` 是同一 ABI 的"扁平整数"投影，供 cinterop 生成绑定，
+两者函数签名必须逐个对应。
+
+## 1. 版本规则
+
+- `LUME_RT_ABI_VERSION`（当前为 `1`）由 `lume_rt_abi_version()` 在运行时返回。
+- JVM（`LumeRt.kt`）与 Kotlin/Native（`LumeRt.native.kt`）在 `start()` 时校验该值；
+  不匹配立即抛异常，不尝试兼容。
+- **递增规则**：任何改变函数签名、结构体布局、枚举数值、返回值语义或缓冲区生命周期的改动，
+  必须递增版本号。仅新增函数、新增枚举值（追加在末尾）属于向后兼容扩展，不递增。
+- ABI 版本与 Lume 语言版本、StringZilla 版本**独立**；`--runtime-info --json` 会分别输出它们。
+
+## 2. 稳定入口面（stable surface）
+
+以下入口属于 v1 稳定契约，跨版本保证兼容：
+
+| 分类 | 入口 | 语义要点 |
+|---|---|---|
+| 生命周期 | `lume_rt_abi_version` / `lume_rt_init` / `lume_rt_shutdown` | `init` 必须在其他调用前执行；返回非 0 表示失败 |
+| 错误 | `lume_rt_error` | 见 §5 缓冲区生命周期 |
+| FFI | `lume_ffi_open/sym/bind/call/close` | bind 一次、call 多次；`argc` 上限 8 |
+| 数学 | `lume_math_{sin,cos,tan,exp,log,sqrt,pow}_exact` 及 `_fast` / `_batch` | exact 走系统 libm；fast 走 LLVM 内建，约 1 ULP；batch 为显式 4 路 |
+| 字符串 | `lume_str_find/rfind/count/equal/compare/hash/bytesum/utf8_count/lower_ascii/upper_ascii/len/caps/version` | 长度显式传入，不依赖 NUL；未找到返回 `-1`（i64） |
+| 日志 | `lume_log_set_callback` / `lume_log` / `lume_log_dropped_count` | 热路径只编码不格式化；回调在后台线程；环满丢事件并计数 |
+| GPU | `lume_gpu_backend_count/kind/name/active_backend/register_kernel/launch_i64` | CUDA → oneAPI → Vulkan 探测；无库回落到 CPU kernel |
+
+`lume_value` 是跨 FFI 的唯一值容器：`kind` 区分 `VOID/I64/F64/PTR`，`bits` 用 64 位承载
+整数或浮点位模式。这样避免 C 联合体在不同 ABI 下的对齐差异。
+
+## 3. 扩展面（extension surface）
+
+以下属于**可增长**区域，宿主应容忍新增项：
+
+- `lume_gpu_backend` 枚举可能追加新后端值（始终追加在末尾，不改变现有数值）。
+- `lume_str_caps()` 能力掩码可能新增 bit；未知 bit 应忽略而非报错。
+- `lume_log_level` 可能追加级别；回调端对未知 level 应回退到默认打印。
+- 新增的 `lume_*` 函数不影响已有调用方；宿主可用 `dlsym` 探测后选择性使用。
+
+`--runtime-info --json` 是宿主探测能力面的推荐入口，`gpu_search` 固定为
+`["cuda","oneapi","vulkan"]` 顺序。
+
+## 4. 线程与所有权规则
+
+- `lume_rt_init` / `lume_rt_shutdown` 只能在主线程调用一次，非线程安全。
+- `lume_log` 可从任意线程调用：SPSC 环保证生产者不阻塞，满时丢事件并递增
+  `lume_log_dropped_count()`。
+- 日志回调发生在**后台消费线程**，不是产生日志的线程；回调内不得调用 `lume_rt_shutdown`。
+- `lume_ffi_*` 返回的句柄由调用方负责 `lume_ffi_close`（`bind` 句柄随 library 句柄释放）。
+- 所有 `const char*` 输入只在调用期间有效；运行时不会持有传入指针。
+- GPU kernel 统一签名 `int64_t(int64_t,int64_t,int64_t,int64_t)`；f32/f64 按位模式传入。
+
+## 5. `lume_rt_error()` 缓冲区生命周期（重点）
+
+实现细节：`lume_rt.zig` 使用一个**静态全局 1024 字节 buffer**（`last_error`），
+`lume_rt_error()` 写入结尾 NUL 后返回指向它的指针。
+
+契约：
+
+1. **非线程安全**：任何线程的任何失败调用都可能覆盖该 buffer。多线程诊断必须使用
+   `lume_log` 而不是读 `lume_rt_error`。
+2. **瞬时有效**：返回值只在"下一次设置错误的调用之前"有效。调用方必须**立即拷贝**
+   到自己的内存，不得缓存该指针跨调用使用。
+3. 无错误时返回字面量 `"ok"`，同样不应修改。
+4. JDK 27 / Panama 读取时注意：这是裸 C 字符串，`MemorySegment` 的 `byteSize` 为 0，
+   需 `reinterpret(64)` 后再 `getString(0)`；历史 bug 见 `verify.sh` 排错记录。
+5. 缓冲区长度上限 1024 字节，超长错误被截断；不要依赖被截断内容的完整性。
+
+## 6. 与 cinterop 扁平头的关系
+
+`native/cinterop/lume_rt.h` 把 `lume_abi.h` 里的枚举参数改写为 `int32_t`、
+`lume_value` 写成 `struct { int32_t kind; uint64_t bits; }`，目的是避免 cinterop
+生成复杂的枚举包装类型。二进制布局与 `lume_abi.h` 完全一致（枚举底层为 int32），
+因此两份头文件可互换用于同一个 `.so`/`.a`。修改任一处必须同步修改另一处，
+并由 `LUME_RT_ABI_VERSION` 校验在启动时兜底。
+
+## 7. 兼容性检查清单（发版前）
+
+- [ ] `lume_rt_abi_version()` 与宿主常量一致
+- [ ] `--runtime-info --json` 可解析，含 `rt_version` / `ffi` / `math` / `gpu_search`
+- [ ] `LUME_GPU_DISABLE=all` 时 `gpu_active=none` 且 `!gpu` 函数仍返回正确值
+- [ ] `log_dropped` 字段存在且为整数
+- [ ] `bash tools/test-boundaries.sh` 全绿
