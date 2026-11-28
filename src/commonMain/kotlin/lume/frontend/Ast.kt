@@ -28,7 +28,13 @@ data class Field(val target: Expr, val name: String) : Expr
 data class StructInit(val name: String, val fields: List<Pair<String, Expr>>) : Expr
 data class IfExpr(val cond: Expr, val then: Block, val elseBranch: Expr?) : Expr
 data class MatchExpr(val subject: Expr, val arms: List<MatchArm>) : Expr
-data class ForExpr(val pattern: Pattern, val iter: Expr, val body: Block) : Expr
+/** 循环级标注支持 @unroll（常量边界时由 emitter 发射 affine.for）。 */
+data class ForExpr(
+    val pattern: Pattern,
+    val iter: Expr,
+    val body: Block,
+    val annotations: List<Annotation> = emptyList(),
+) : Expr
 data class FnExpr(val sig: FnSig, val body: Block) : Expr
 data class BlockExpr(val block: Block) : Expr
 

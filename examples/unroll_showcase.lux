@@ -1,0 +1,12 @@
+# @unroll 验证：常量边界 for 发射 affine.for，由 pipeline 全展开后降级回 scf。
+# 期望 answer() == 140 (0²+1²+2²+3²+4²+5²+6²+7²)
+
+sum_squares = () -> (total: i64):
+    total = 0
+    @unroll for i in 0..8:
+        total = total + i * i
+    total
+
+answer = () -> (v: i64):
+    v = sum_squares()
+    v

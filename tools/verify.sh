@@ -91,4 +91,75 @@ if [ -f "$ROOT/examples/runtime_showcase.lux" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- @unroll 展开断言
+echo "=> 4. @unroll 常量边界展开验证"
+UNROLL_SRC="$ROOT/examples/unroll_showcase.lux"
+if [ -f "$UNROLL_SRC" ]; then
+    UNROLL_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$UNROLL_SRC" --main answer --emit-only 2>/dev/null)
+    UNROLL_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$UNROLL_SRC" --main answer --out "$OUT/unroll" 2>/dev/null | tail -1)
+    if [ "$UNROLL_VAL" = "140" ] && [[ "$UNROLL_EMIT" == *'affine.for'* ]]; then
+        echo "   [PASS] @unroll 生效 (结果=140, emitter 输出 affine.for)"
+    else
+        echo "   [FAIL] @unroll 异常: value='$UNROLL_VAL'" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- 自动 affine.for / 大循环保护
+echo "=> 5. 常量边界自动 affine.for 与大循环保护"
+AUTO_SRC="$ROOT/examples/auto_unroll_showcase.lux"
+LARGE_SRC="$ROOT/examples/large_loop_showcase.lux"
+if [ -f "$AUTO_SRC" ] && [ -f "$LARGE_SRC" ]; then
+    AUTO_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$AUTO_SRC" --main answer --emit-only 2>/dev/null)
+    AUTO_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$AUTO_SRC" --main answer --out "$OUT/auto" 2>/dev/null | tail -1)
+    LARGE_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$LARGE_SRC" --main answer --emit-only 2>/dev/null)
+    LARGE_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$LARGE_SRC" --main answer --out "$OUT/large" 2>/dev/null | tail -1)
+    if [ "$AUTO_VAL" = "14" ] && [[ "$AUTO_EMIT" == *'affine.for'* ]] &&
+       [ "$LARGE_VAL" = "328350" ] && [[ "$LARGE_EMIT" == *'scf.for'* ]]; then
+        echo "   [PASS] 小边界自动 affine.for(14) + 大边界退回 scf.for(328350)"
+    else
+        echo "   [FAIL] 自动 affine/大循环保护异常: auto='$AUTO_VAL' large='$LARGE_VAL'" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- struct 字段访问断言
+echo "=> 6. struct 构造与字段访问"
+STRUCT_SRC="$ROOT/examples/struct_showcase.lux"
+if [ -f "$STRUCT_SRC" ]; then
+    STRUCT_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$STRUCT_SRC" --main answer --emit-only 2>/dev/null)
+    STRUCT_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$STRUCT_SRC" --main answer --out "$OUT/struct" 2>/dev/null | tail -1)
+    if [ "$STRUCT_VAL" = "9" ] && [[ "$STRUCT_EMIT" == *'llvm.insertvalue'* ]] &&
+       [[ "$STRUCT_EMIT" == *'llvm.extractvalue'* ]]; then
+        echo "   [PASS] struct 字段访问 (结果=9, insertvalue/extractvalue 生效)"
+    else
+        echo "   [FAIL] struct 字段访问异常: value='$STRUCT_VAL'" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- @repr(C) 宽度断言
+echo "=> 7. @repr(C) 字段宽度"
+REPRC_SRC="$ROOT/examples/reprc_showcase.lux"
+if [ -f "$REPRC_SRC" ]; then
+    REPRC_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$REPRC_SRC" --main answer --emit-only 2>/dev/null)
+    REPRC_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$REPRC_SRC" --main answer --out "$OUT/reprc" 2>/dev/null | tail -1)
+    if [ "$REPRC_VAL" = "2" ] && [[ "$REPRC_EMIT" == *'!llvm.struct<(i32, i32)>'* ]]; then
+        echo "   [PASS] @repr(C) u32 按 i32 发射 (结果=2)"
+    else
+        echo "   [FAIL] @repr(C) 宽度异常: value='$REPRC_VAL'" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

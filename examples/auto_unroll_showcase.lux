@@ -1,0 +1,12 @@
+# 常量边界自动 affine.for：无需 @unroll，trip count 4 <= 16，应全展开。
+# 期望 answer() == 14 (0²+1²+2²+3²)
+
+sum_squares = () -> (total: i64):
+    total = 0
+    for i in 0..4:
+        total = total + i * i
+    total
+
+answer = () -> (v: i64):
+    v = sum_squares()
+    v

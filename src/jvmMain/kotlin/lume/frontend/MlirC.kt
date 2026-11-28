@@ -60,8 +60,11 @@ class MlirC(private val libraryPath: String) : AutoCloseable {
 
         // 注意：mlirOpPassManagerAddPipeline 已经嵌套在 builtin.module 下，
         // 这里只放 pass 元素，不能再包一层 builtin.module(...)。
-        const val LOWER_PIPELINE =
-            "convert-scf-to-cf," +
+const val LOWER_PIPELINE =
+    // @unroll 生成的 affine.for 先全展开，再降级回 scf；无 affine.for 时这两个 pass 是 no-op。
+    "func.func(affine-loop-unroll{unroll-factor=-1})," +
+        "lower-affine," +
+        "convert-scf-to-cf," +
                 "convert-arith-to-llvm," +
                 "convert-cf-to-llvm," +
                 "expand-strided-metadata," +

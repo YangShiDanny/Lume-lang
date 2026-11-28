@@ -4,7 +4,9 @@ class MlirEmitException(message: String) : Exception(message)
 
 /**
  * 生命周期第四阶段：AST -> MLIR 文本。
- * 方言：func / arith / cf / scf / memref / llvm。
+ * 方言：func / arith / cf / scf / affine / memref / llvm。
+ * @unroll 且 Range 两端为字面量时发射 affine.for，由 pipeline 的
+ * func.func(affine-loop-unroll) 全展开，再经 lower-affine 降级回 scf。
  * 输出可被 MLIR C API 直接解析、验证、降级与 JIT。
  */
 class MlirEmitter {
@@ -38,7 +40,7 @@ class MlirEmitter {
         varTypes = LinkedHashMap()
         storage = LinkedHashMap()
 
-        sb.appendLine("// LumeC generated MLIR | dialects: func, arith, cf, scf, memref, llvm")
+        sb.appendLine("// LumeC generated MLIR | dialects: func, arith, cf, scf, affine, memref, llvm")
         sb.appendLine("module {")
         // 统一 GPU 运算入口：后端差异全部封装在 Zig 运行时内部
         sb.appendLine("  func.func private @lume_gpu_launch_i64(!llvm.ptr, i64, i64, i64, i64, i64) -> i64")
@@ -72,9 +74,17 @@ class MlirEmitter {
         else -> "i64"
     }
 
+    /** C ABI 字段宽度：u32 -> i32、usize/u64 -> i64；其余沿用 Lume 默认映射。 */
+    private fun mlirFieldType(t: TypeRef, cAbi: Boolean): String = when {
+        cAbi && t.name == "u32" -> "i32"
+        cAbi && (t.name == "u64" || t.name == "usize") -> "i64"
+        else -> mlirType(t)
+    }
+
     private fun mlirStructType(name: String): String {
         val fields = info.structFields[name] ?: return "!llvm.struct<()>"
-        val inner = fields.joinToString(", ") { mlirType(it.ty).ifEmpty { "i8" } }
+        val cAbi = name in info.structReprC
+        val inner = fields.joinToString(", ") { mlirFieldType(it.ty, cAbi).ifEmpty { "i8" } }
         return "!llvm.struct<($inner)>"
     }
 
@@ -89,6 +99,16 @@ class MlirEmitter {
         val v = fresh()
         sb.appendLine("  $v = arith.constant $value : $ty")
         return v
+    }
+
+    /** 整数位宽，用于 struct 字段的宽度适配。 */
+    private fun mlirIntWidth(ty: String): Int = when (ty) {
+        "i1" -> 1
+        "i8" -> 8
+        "i16" -> 16
+        "i32" -> 32
+        "i64", "index", "!llvm.ptr" -> 64
+        else -> 64
     }
 
     /** memref 索引必须是 index 类型的 SSA 值，字面量 0 不被 MLIR 23 接受。 */
@@ -265,7 +285,7 @@ class MlirEmitter {
 
     private fun emitExpr(e: Expr): Pair<String, String>? = when (e) {
         is IntLit -> constant("${e.value}", "i64") to "i64"
-        is FloatLit -> constant("$e.value", "f64") to "f64"
+        is FloatLit -> constant("${e.value}", "f64") to "f64"
         is BoolLit -> constant(if (e.value) "true" else "false", "i1") to "i1"
         is StrLit -> stringLiteral(e.value) to "!llvm.ptr"
         is NilLit -> null
@@ -533,19 +553,77 @@ class MlirEmitter {
         return v to elemTy
     }
 
+    /** 从 MLIR struct 类型反查 struct 名，用于字段索引。 */
+    private fun structNameOf(ty: String): String? =
+        info.structFields.keys.firstOrNull { mlirStructType(it) == ty }
+
     private fun emitField(e: Field): Pair<String, String> {
         val target = emitExpr(e.target) ?: throw MlirEmitException("字段访问目标没有值")
-        if (e.name == "len") return constant("0", "i64") to "i64"
+        if (e.name == "len" && target.second == "!llvm.ptr") {
+            return constant("0", "i64") to "i64"
+        }
+        val name = structNameOf(target.second)
+            ?: throw MlirEmitException("字段访问目标不是已知 struct: ${target.second}")
+        val fields = info.structFields[name]!!
+        val idx = fields.indexOfFirst { it.name == e.name }
+        if (idx < 0) throw MlirEmitException("struct $name 没有字段 ${e.name}")
         val v = fresh()
-        sb.appendLine("  $v = llvm.mlir.undef : i64")
-        return v to "i64"
+        // MLIR 23 的 llvm.extractvalue 结果类型由聚合体推导，不能写 `-> i64`。
+        sb.appendLine("  $v = llvm.extractvalue ${target.first}[$idx] : ${target.second}")
+        val fieldTy = mlirFieldType(fields[idx].ty, name in info.structReprC)
+        // struct 内部字段可能是 C 宽度（i32），但 Lume 标量运算统一用 i64，
+        // 取出时显式扩展回默认宽度，避免函数边界类型不匹配。
+        if (fieldTy != mlirType(fields[idx].ty)) {
+            val wide = mlirType(fields[idx].ty)
+            val adapted = fresh()
+            if (isFloat(wide)) {
+                sb.appendLine("  $adapted = arith.sitofp $v : $fieldTy to $wide")
+            } else {
+                sb.appendLine("  $adapted = arith.extsi $v : $fieldTy to $wide")
+            }
+            return adapted to wide
+        }
+        return v to fieldTy
     }
 
     private fun emitStructInit(e: StructInit): Pair<String, String> {
+        val fields = info.structFields[e.name]
+            ?: throw MlirEmitException("未知 struct: ${e.name}")
         val ty = mlirStructType(e.name)
-        val v = fresh()
-        sb.appendLine("  $v = llvm.mlir.undef : $ty")
-        return v to ty
+        var agg = fresh()
+        sb.appendLine("  $agg = llvm.mlir.undef : $ty")
+        // 按源码给出的字段名查声明顺序索引，逐个 insertvalue，未给字段保持 undef。
+        for ((fname, fexpr) in e.fields) {
+            val idx = fields.indexOfFirst { it.name == fname }
+            if (idx < 0) throw MlirEmitException("struct ${e.name} 没有字段 $fname")
+            var value = emitExpr(fexpr) ?: throw MlirEmitException("struct 字段 $fname 没有值")
+            // 字段声明类型可能与表达式推断类型不同（如 repr(C) 的 u32=i32，字面量恒为 i64）。
+            val want = mlirFieldType(fields[idx].ty, e.name in info.structReprC)
+            if (want != value.second) {
+                val adapted = fresh()
+                when {
+                    isFloat(want) && !isFloat(value.second) ->
+                        sb.appendLine("  $adapted = arith.sitofp ${value.first} : ${value.second} to $want")
+                    !isFloat(want) && isFloat(value.second) ->
+                        sb.appendLine("  $adapted = arith.fptosi ${value.first} : ${value.second} to $want")
+                    else -> {
+                        val w = mlirIntWidth(want)
+                        val vw = mlirIntWidth(value.second)
+                        if (w < vw) {
+                            sb.appendLine("  $adapted = arith.trunci ${value.first} : ${value.second} to $want")
+                        } else {
+                            sb.appendLine("  $adapted = arith.extsi ${value.first} : ${value.second} to $want")
+                        }
+                    }
+                }
+                value = adapted to want
+            }
+            val next = fresh()
+            // llvm.insertvalue 操作数顺序：值在前，聚合体在后；类型标注是聚合体类型。
+            sb.appendLine("  $next = llvm.insertvalue ${value.first}, $agg[$idx] : $ty")
+            agg = next
+        }
+        return agg to ty
     }
 
     private fun emitIf(e: IfExpr): Pair<String, String> {
@@ -573,31 +651,57 @@ class MlirEmitter {
     private fun emitFor(e: ForExpr): Pair<String, String> {
         val range = e.iter as? RangeExpr
             ?: throw MlirEmitException("for 目前只支持 Range 迭代")
-        val lo = emitExpr(range.from) ?: throw MlirEmitException("Range 起点无效")
-        var hi = emitExpr(range.to) ?: throw MlirEmitException("Range 终点无效")
-        if (range.inclusive) {
-            val one = constant("1", hi.second)
-            val next = fresh()
-            sb.appendLine("  $next = arith.addi ${hi.first}, $one : ${hi.second}")
-            hi = next to hi.second
-        }
-        val step = constant("1", "i64")
-        val init = constant("0", "i64")
+        // @unroll 只对字面量边界生效：affine.for 要求边界是 affine 表达式，
+        // 且 affine-loop-unroll 只有在 trip count 已知时才能完全展开。
+        // 非常量边界静默退化成 scf.for，保持原有语义。
+        val unroll = e.annotations.any { it.name == "unroll" }
+        val loLit = (range.from as? IntLit)?.value
+        val hiLit = (range.to as? IntLit)?.value?.let { if (range.inclusive) it + 1 else it }
+        val trip = if (loLit != null && hiLit != null) hiLit - loLit else null
+        // 常量边界默认走 affine.for，让 affine-loop-unroll / vectorize 能看见循环。
+        // 但 pipeline 用 unroll-factor=-1 全展开，所以 trip count 超过 16 且无显式
+        // @unroll 时退回 scf.for，避免把大循环炸成上千条指令。
+        val affineMode = trip != null && (if (unroll) trip >= 1 else trip in 1L..16L)
 
-        fun asIndex(value: String, ty: String): String {
-            if (ty == "index") return value
-            val v = fresh()
-            sb.appendLine("  $v = arith.index_cast $value : $ty to index")
-            return v
+        val lo: Pair<String, String>
+        var hi: Pair<String, String>
+        if (affineMode) {
+            // 直接生成 index 类型常量，省掉 index_cast，让边界成为干净的 affine symbol。
+            lo = constant(loLit.toString(), "index") to "index"
+            hi = constant(hiLit.toString(), "index") to "index"
+        } else {
+            lo = emitExpr(range.from) ?: throw MlirEmitException("Range 起点无效")
+            hi = emitExpr(range.to) ?: throw MlirEmitException("Range 终点无效")
+            if (range.inclusive) {
+                val one = constant("1", hi.second)
+                val next = fresh()
+                sb.appendLine("  $next = arith.addi ${hi.first}, $one : ${hi.second}")
+                hi = next to hi.second
+            }
         }
-        val loIdx = asIndex(lo.first, lo.second)
-        val hiIdx = asIndex(hi.first, hi.second)
-        val stepIdx = asIndex(step, "i64")
+        val init = constant("0", "i64")
         val result = fresh()
-        sb.appendLine(
-            "  $result = scf.for %i = $loIdx to $hiIdx step $stepIdx " +
-                "iter_args(%acc = $init) -> i64 {"
-        )
+        if (affineMode) {
+            sb.appendLine(
+                "  $result = affine.for %i = ${lo.first} to ${hi.first} " +
+                    "iter_args(%acc = $init) -> i64 {"
+            )
+        } else {
+            fun asIndex(value: String, ty: String): String {
+                if (ty == "index") return value
+                val v = fresh()
+                sb.appendLine("  $v = arith.index_cast $value : $ty to index")
+                return v
+            }
+            val step = constant("1", "i64")
+            val loIdx = asIndex(lo.first, lo.second)
+            val hiIdx = asIndex(hi.first, hi.second)
+            val stepIdx = asIndex(step, "i64")
+            sb.appendLine(
+                "  $result = scf.for %i = $loIdx to $hiIdx step $stepIdx " +
+                    "iter_args(%acc = $init) -> i64 {"
+            )
+        }
 
         val savedEnv = LinkedHashMap(env)
         val savedTypes = LinkedHashMap(varTypes)
@@ -622,7 +726,7 @@ class MlirEmitter {
         emitBlock(e.body)
         val bodyValue = e.body.tail?.let { emitExpr(it) }
         val yieldValue = bodyValue?.first ?: (accName?.let { env[it] } ?: "%acc")
-        sb.appendLine("  scf.yield $yieldValue : i64")
+        sb.appendLine("  ${if (affineMode) "affine.yield" else "scf.yield"} $yieldValue : i64")
         blockTerminated = savedTerminated
         sb.appendLine("}")
 

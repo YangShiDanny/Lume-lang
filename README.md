@@ -58,7 +58,7 @@ Lume lang（v0.1 实际结构）
 │   └── vendor/stringzilla/ # StringZilla v6 源码 (Apache-2.0)
 ├── ffi/headers/            # 统一暴露的 C ABI 头文件
 ├── native/cinterop/        # Kotlin/Native cinterop 定义 + 扁平 ABI 头
-├── examples/               # .lux 样例 (verify / runtime / str / syntax showcase)
+├── examples/               # .lux 样例 (verify / runtime / str / unroll / auto-unroll / large-loop / syntax)
 ├── docs/                   # 语法、StringZilla GPU 评估、运行时 ABI 契约
 ├── licenses/               # 第三方完整许可证
 └── tools/                  # setup-mlir / build-native-libs / verify / test-boundaries
@@ -155,7 +155,9 @@ Lume 的 FFI 是一等公民，贯穿语言核心：
 | `tools/build-native-libs.sh` / `.ps1` | 为 Kotlin/Native 构建 `liblume_rt.a` 与 MLIR CAPI 库 |
 | `tools/verify.sh` | JVM 端到端验证 + 三个边界断言（ABI/环满/无 GPU 回落） |
 | `tools/test-boundaries.sh` | 四类黑盒边界测试（FFI 失败/GPU 回落/SPSC/数学） |
+| `tools/bench-stringzilla.sh` | StringZilla vs libc 吞吐基准（结果见 `docs/benchmarks.md`） |
 | `docs/runtime-abi.md` | v1 运行时 ABI 契约（稳定入口、扩展面、版本规则、error buffer 生命周期） |
+| `docs/benchmarks.md` | 基准方法与当前结果（含 serial shim 慢于 glibc memmem 的如实记录） |
 | `.github/workflows/build.yml` | Linux/macOS/Windows 矩阵构建 jar 与 native 可执行文件 |
 
 常用命令：
@@ -176,7 +178,13 @@ java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \
   "$HOME/WorkBuddy/tmp/LumeLang/lumec.jar" \
   lume.frontend.LumeCliKt examples/runtime_showcase.lux --main answer   # 期望 42
 EXPECTED=80 bash tools/verify.sh examples/str_showcase.lux              # 字符串内建，期望 80
+EXPECTED=140 bash tools/verify.sh examples/unroll_showcase.lux          # @unroll 全展开，期望 140
+EXPECTED=14 bash tools/verify.sh examples/auto_unroll_showcase.lux      # 小边界自动 affine.for，期望 14
+EXPECTED=328350 bash tools/verify.sh examples/large_loop_showcase.lux   # 大边界退回 scf.for，期望 328350
+EXPECTED=9 bash tools/verify.sh examples/struct_showcase.lux            # struct 字段访问，期望 9
+EXPECTED=2 bash tools/verify.sh examples/reprc_showcase.lux             # @repr(C) u32=i32，期望 2
 bash tools/test-boundaries.sh                          # 四类边界，6/6
+bash tools/bench-stringzilla.sh                        # StringZilla vs libc 吞吐
 bash tools/build-native-libs.sh                        # 构建 native 依赖库（Linux/macOS）
 gradle --no-daemon jvmJar linkReleaseExecutableLinuxX64 # jar + native 可执行文件
 java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \

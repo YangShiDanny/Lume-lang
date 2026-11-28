@@ -12,6 +12,7 @@
 - [x] 语法：标注、效果 `!io/!gpu`、块表达式、struct/tuple 模式、闭区间 `..=`、提前 `return`、`match` 穷尽性
 - [x] `gpu kernel(args)` 单一语法，调用方 `!gpu` 效果传播检查
 - [x] `str.*` 字符内建（`find / rfind / count / equal / compare / hash / bytesum / utf8_count`），语义与 MLIR 共用 `StrBuiltins.kt` 签名表
+- [x] **循环优化接线：`@unroll` + 常量边界自动 `affine.for`**——AST/Parser/Semantics/Emitter 全链路。字面量边界且 trip count ≤16 自动发 `affine.for`，`@unroll` 强制任意正数 trip 全展开，更大边界退回 `scf.for` 防代码爆炸；pipeline 接入 `func.func(affine-loop-unroll{unroll-factor=-1})` + `lower-affine`。实测：8 次→8 条 `llvm.mul`（结果 140）、4 次自动→4 条（14）、100 次保持 1 条循环体 `llvm.mul`（328350，emit 仍为 `scf.for`）。固化进 `verify.sh` 第 4/5 组断言；回归 `verify.lux` 172
 
 ### 后端与运行时
 - [x] MLIR C API 经 Panama FFI 直连：解析、验证、pass pipeline、LLVM IR、ExecutionEngine JIT
@@ -43,11 +44,15 @@
 - [x] `docs/runtime-abi.md`：v1 ABI 契约（稳定入口面、扩展面、线程与所有权、`lume_rt_error` 静态 buffer 生命周期、cinterop 扁平头对应关系），87 行
 - [x] README 架构图拆成「当前实现 v0.1」与「目标架构 v1.0」两张，修正 `test.lume`→`x.lux`、清理已删除的 Rust/C++/UI 目录描述；THIRD_PARTY_NOTICES 补 libm/libc 行
 - [x] 定位 Kotlin/Native 编译在本沙箱的三级环境障碍：`run_konan` 写死 `-Xmx3G`、tar 解压恢复 1970 时间戳被禁（utime）、fork 的 worker JVM 地址空间耗尽（连 64MB metaspace 都分配失败）。均属环境问题非代码问题；CI 干净 runner 不受影响
+- [x] **struct 构造与字段访问落地**：`emitStructInit` 用 `llvm.insertvalue`、`emitField` 用 `llvm.extractvalue` 替换 `undef` 占位（按声明顺序索引）；修复 FloatLit 发射 bug（`"$e.value"` → `"${e.value}"`，`syntax_showcase` 的 f64 常量不再非法）。`examples/struct_showcase.lux` 返回 9，固化进 `verify.sh` 第 6 组断言
+- [x] **@repr(C) C ABI 字段宽度**：`SemanticInfo` 保存 `structReprC` 集合；`mlirStructType` 对 repr(C) 的 `u32` 发 `i32`、`u64/usize` 发 `i64`，并在 insert/extract 两侧做 trunci/extsi 宽度适配。`examples/reprc_showcase.lux` 返回 2，固化进 `verify.sh` 第 7 组断言
+- [x] **性能基准** `tools/bench-stringzilla.sh` + `docs/benchmarks.md`：实测当前 serial/SWAR shim 的 `find` 5.04 GB/s vs glibc memmem 10.15 GB/s（0.50x，因 AVX2 未启用）、utf8 计数 1.10x；如实记录差距，对应 SIMD dispatch WIP
 
 ---
 
 ## 🚧 WIP（已开工，未收尾）
 
+- [ ] **循环向量化**：`affine-super-vectorize` 实测对当前标量累加循环无有效产出（reduction 选项语法也受限），暂不硬接；等类 NumPy 的 `linalg.generic` 落地后由 `linalg-vectorization` 自动获得收益，无需为标量循环单独写优化器
 - [ ] **GPU 设备端 codegen**：目前完成的是发现、统一调度与 CPU 回落；CUDA PTX / Level-Zero / Vulkan compute pipeline 尚未生成设备代码
 - [ ] **MLIR CAPI 静态链接**：runtime 已静态链接，但 MLIR 仍是动态库；把 CAPI 静态归档交给 cinterop 后才能得到真正单文件 native 可执行文件
 - [ ] **StringZilla SIMD dispatch 链接**：vendor 里的 AVX2/AVX-512 内核已内置，但静态库在当前 10MB `/tmp` 与链接器内存限制下会被打爆；当前先走稳定的 header-only serial/SWAR shim
@@ -55,16 +60,20 @@
 - [ ] **字符串长度追踪**：字面量直接用全局数组长度，普通 `str` 值靠 `lume_str_len`（依赖 NUL 结尾）；计划给 `str` 类型携带显式长度元数据
 - [ ] **Unicode 字符操作**：StringZilla 已有 `utf8_uncased_fold / graphemes / wordbreaks / norm / sentences` 内核，尚未逐项暴露成 Lume 内建；大小写转换目前只有 ASCII 原地版本
 - [ ] **StringZilla 批量字符串 API**：`strings_to_tape` / `sort` / `intersect` / `levenshtein` 引擎尚未做成 Lume 侧集合操作
-- [ ] `@repr(C)` 只做了语法与位置校验，struct 字段的 C ABI 布局尚未在 MLIR 中落地
-- [ ] struct 构造、tuple/struct 模式目前能解析并校验，MLIR 发射仍是 `undef` 占位
-- [ ] 性能基准：缺 StringZilla 与 libc `memmem/strlen` 的吞吐对比、FFI 调用开销剖析
+- [ ] **struct 具名返回槽**：`syntax_showcase.lux` 的 `make_vec = () -> (v: Vec3)` 仍失败——返回槽走 `memref`，而 `memref<1x!llvm.struct<...>>` 是非法元素类型；需改用 `llvm.alloca` + `llvm.store/load`（MLIR 23 语法 `llvm.store %v, %p : <valueTy>, !llvm.ptr` 已实测）。tuple/struct 模式匹配也未真正解构
+- [ ] **StringZilla SIMD dispatch 后重跑基准**：启用 AVX2/AVX-512 后 `find` 预期追平 glibc；另补 Panama FFI 调用开销测量，分离算法吞吐与 FFI 边界成本
 
 ---
 
 ## ⬜ 未完成（规划中）
 
 - [ ] GPU 三后端设备代码：CUDA PTX、oneAPI Level-Zero、Vulkan compute shader
-- [ ] 集合与泛型迭代：`for x in <collection>`（当前仅 `Range`）、`Tensor<T>` / `Array<T>` 语义与布局
+- [ ] 集合与泛型迭代：`for x in <collection>`（当前仅 `Range`）
+- [ ] **类 NumPy 数组（分四阶段，收益最大的一块）**：核心是 `ptr + shape + strides` 视图语义 + 编译期广播检查 + `linalg.generic` 发射 + MLIR 现成 pass，**不自己写数组循环优化器**
+  - [ ] 阶段一 视图与逐元素：`Array<T>` 类型（T 限标量 `f32/f64/i32/i64/bool`）、`lume_array_view` 运行时结构、`SemanticAnalyzer.broadcastShape()` 编译期广播拒绝、逐元素 `+ - * /` 发射 `linalg.generic`；验收 `Array[1.0,2.0,3.0] + 1.0` 能编译/JIT/结果正确
+  - [ ] 阶段二 归约与切片：`sum/mean` 全数组归约（先不做 `axis`，`linalg.generic` 的 `reduction` iterator）、切片 `a[l:r]` 只改 strides/offset 零拷贝
+  - [ ] 阶段三 接入 linalg 优化 pass：pipeline 加 `-linalg-fuse-elementwise-ops` / `-linalg-vectorization`，确认生成 `vector.transfer_read/write` 而非标量循环；**暴力枚举优化在此自动搭车生效**
+  - [ ] 阶段四 GPU / StringZilla 预留：`@gpu.kernel` 数组参数映射 `gpu.launch` buffer；`Strs` 作为特殊 `Array<str>` 的接入评估（与 `docs/stringzilla-gpu.md` 对齐，不与通用 `Array` 混用）
 - [ ] 真正的方法与 trait / 接口系统（当前方法通过自由函数 + 第一参数实现）
 - [ ] 独立 LumeGC（当前内存由 Kotlin/MLIR JIT 与 Zig 运行时按 C ABI 管理）
 - [ ] 语言服务器 / IDE 插件 / 调试器集成
@@ -77,9 +86,15 @@
 ## 快速验证
 
 ```bash
-bash tools/verify.sh                                  # 期望 172
+bash tools/verify.sh                                  # 期望 172 + 4 组断言
 EXPECTED=80 bash tools/verify.sh examples/str_showcase.lux   # StringZilla 内建
+EXPECTED=140 bash tools/verify.sh examples/unroll_showcase.lux # @unroll 全展开
+EXPECTED=14 bash tools/verify.sh examples/auto_unroll_showcase.lux   # 自动 affine.for
+EXPECTED=328350 bash tools/verify.sh examples/large_loop_showcase.lux # 大循环保护
+EXPECTED=9 bash tools/verify.sh examples/struct_showcase.lux   # struct 字段访问
+EXPECTED=2 bash tools/verify.sh examples/reprc_showcase.lux    # @repr(C) 宽度
 bash tools/test-boundaries.sh                         # 四类边界，6/6
+bash tools/bench-stringzilla.sh                       # StringZilla 吞吐基准
 java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \
   "$HOME/WorkBuddy/tmp/LumeLang/lumec.jar" \
   lume.frontend.LumeCliKt examples/verify.lux --runtime-info --json

@@ -312,7 +312,13 @@ class Parser(private val tokens: List<Token>) {
         }
         TokenType.IF -> parseIf()
         TokenType.MATCH -> parseMatch()
-        TokenType.FOR -> parseFor()
+        TokenType.FOR -> parseFor(emptyList())
+        TokenType.AT -> {
+            // 循环级标注：@unroll for i in 0..8:
+            val anns = parseAnnotations()
+            if (!check(TokenType.FOR)) error("@标注目前只能用于 for 循环或顶层声明")
+            parseFor(anns)
+        }
         else -> error("期望表达式, 得到 ${peek().type}")
     }
 
@@ -387,14 +393,14 @@ class Parser(private val tokens: List<Token>) {
         error("期望模式, 得到 ${peek().type}")
     }
 
-    private fun parseFor(): ForExpr {
+    private fun parseFor(annotations: List<Annotation>): ForExpr {
         expect(TokenType.FOR)
         val pat = parsePattern()
         expect(TokenType.IN)
         val iter = parseExpr()
         expect(TokenType.COLON)
         skipNewlines()
-        return ForExpr(pat, iter, parseIndentedBlock())
+        return ForExpr(pat, iter, parseIndentedBlock(), annotations)
     }
 
     private fun parseType(): TypeRef {

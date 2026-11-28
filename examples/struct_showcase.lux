@@ -1,0 +1,20 @@
+# struct 构造与字段访问的真实 MLIR 发射验证
+# 期望 answer() == 2 (Point.y)
+
+struct Point:
+    x: i64
+    y: i64
+
+get_y = () -> (r: i64):
+    p = Point { x: 1, y: 2 }
+    r = p.y
+    r
+
+get_x = () -> (r: i64):
+    q = Point { x: 7, y: 9 }
+    r = q.x
+    r
+
+answer = () -> (v: i64):
+    v = get_y() + get_x()
+    v

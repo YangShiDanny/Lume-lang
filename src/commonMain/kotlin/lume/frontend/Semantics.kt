@@ -23,6 +23,8 @@ data class SemanticInfo(
     val functionReturns: Map<String, TypeRef?>,
     val functionEffects: Map<String, Set<String>>,
     val structFields: Map<String, List<Param>>,
+    /** 声明了 @repr(C) 的 struct 名；这些 struct 的字段按 C ABI 宽度发射。 */
+    val structReprC: Set<String> = emptySet(),
 )
 
 private data class BindingInfo(val ty: TypeRef, val mutable: Boolean)
@@ -60,6 +62,7 @@ class SemanticAnalyzer {
         val functions = LinkedHashMap<String, FnDecl>()
         val globals = LinkedHashMap<String, TypeRef>()
         val structs = LinkedHashMap<String, List<Param>>()
+        val reprCStructs = LinkedHashSet<String>()
 
         for (d in module.decls) {
             when (d) {
@@ -76,6 +79,9 @@ class SemanticAnalyzer {
                 is StructDecl -> {
                     if (structs.containsKey(d.name)) diags.error("重复定义 struct ${d.name}")
                     structs[d.name] = d.fields
+                    if (d.annotations.any { it.name == "repr" && it.args.singleOrNull() == "C" }) {
+                        reprCStructs.add(d.name)
+                    }
                 }
                 else -> Unit
             }
@@ -94,7 +100,7 @@ class SemanticAnalyzer {
         for ((name, f) in functions) effects[name] = f.fn.sig.effects.toSet()
         effects.putAll(BUILTIN_EFFECTS)
 
-        info = SemanticInfo(globals, functions, returns, effects, structs)
+        info = SemanticInfo(globals, functions, returns, effects, structs, reprCStructs)
 
         validateAnnotations(module)
 
@@ -355,6 +361,11 @@ class SemanticAnalyzer {
         }
 
         is ForExpr -> {
+            for (a in e.annotations) {
+                if (a.name != "unroll" || a.args.isNotEmpty()) {
+                    diags.error("for 只支持无参数 @unroll 标注")
+                }
+            }
             val iterTy = infer(e.iter, env)
             if (iterTy?.name != "Range") diags.error("for 只支持 Range 迭代，实际 $iterTy")
             val bodyEnv = LinkedHashMap(env)

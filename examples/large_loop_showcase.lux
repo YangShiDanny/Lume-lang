@@ -1,0 +1,12 @@
+# 大常量边界保护：trip count 100 > 16，无 @unroll 时退回 scf.for，不展开。
+# 期望 answer() == 328350 (0²+1²+...+99²)
+
+sum_squares = () -> (total: i64):
+    total = 0
+    for i in 0..100:
+        total = total + i * i
+    total
+
+answer = () -> (v: i64):
+    v = sum_squares()
+    v

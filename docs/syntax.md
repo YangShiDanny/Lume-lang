@@ -275,6 +275,7 @@ struct GpuParams:
 | `@repr(C)` | struct 前 | C ABI 布局 | ✅ 语法与位置校验（布局落地待后续） |
 | `@c_abi` | 函数前 | 声明外部 C 函数 | ✅ 发射 `func.func private` |
 | `@gpu.kernel` | 函数前 | GPU kernel 入口 | ✅ 强制 `!gpu` 效果标注 |
+| `@unroll` | `for` 前 | 提示编译器完全展开循环 | ✅ 常量边界发射 `affine.for` 并全展开 |
 
 ### 6.1 FFI 声明 ✅
 
@@ -296,6 +297,25 @@ saxpy = (n: u32, a: f32, x: Ptr<f32>, y: Ptr<f32>) -> () !gpu:
 ```
 
 `thread_id()` 是内建函数，`!gpu` 效果标注强制声明。
+
+### 6.3 循环展开提示 `@unroll` ✅
+
+```lume
+sum_squares = () -> (total: i64):
+    total = 0
+    @unroll for i in 0..8:
+        total = total + i * i
+    total
+```
+
+循环是否走 `affine.for` 由前端按边界决定，**`@unroll` 只是强制信号**：
+
+- Range 两端都是**字面量**（闭区间 `..=` 上界在编译期 +1）且 `trip count <= 16` 时，自动发射 `affine.for`，无需标注。pipeline 执行 `affine-loop-unroll{unroll-factor=-1}` 全展开，再由 `lower-affine` 降级回 scf。
+- `@unroll` 让任意正数 trip count 都走 `affine.for` 并全展开（用于明确知道循环适合展开的场景）。
+- `trip count > 16` 且无 `@unroll` 时退回 `scf.for`，避免把大循环炸成上千条指令；边界是变量或运行时表达式时同样退化为 `scf.for`。
+- 语义与手写循环完全一致：展开只改变 IR 形状，不改变结果。
+
+这是给 MLIR 优化器的"接线"信号，让 `affine-loop-unroll` 等现成 pass 能看见并抓住循环；不需要为枚举循环自己写优化算法。`affine-super-vectorize` 对当前标量循环没有有效产出，暂不接入；类 NumPy 的 `linalg` 管线落地后，逐元素数组运算会自动获得向量化收益，无需逐处标注。
 
 ---
 

@@ -37,3 +37,6 @@ Thumbs.db
 *.log
 tmp/
 scratch/
+
+# ai
+.workbuddy/

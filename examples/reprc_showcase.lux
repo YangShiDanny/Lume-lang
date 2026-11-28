@@ -1,0 +1,16 @@
+# @repr(C) 字段宽度验证：u32 必须是 i32（4 字节），不是默认的 i64。
+# 期望 answer() == 2
+
+@repr(C)
+struct Params:
+    count: u32
+    flag: u32
+
+get_flag = () -> (r: i64):
+    p = Params { count: 1, flag: 2 }
+    r = p.flag
+    r
+
+answer = () -> (v: i64):
+    v = get_flag()
+    v
