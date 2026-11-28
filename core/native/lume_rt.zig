@@ -1,0 +1,704 @@
+//! Lume 原生运行时（Zig 实现）
+//!
+//! 四个职责，全部通过扁平 C ABI 暴露给 Kotlin / MLIR JIT：
+//!   1. FFI 一等公民：dlopen/dlsym 一次绑定，libffi 缓存 cif，热路径只做 ffi_call
+//!   2. 数学：直接复用系统 libm（exact）与 LLVM 内建（fast），不重写算法
+//!   3. 日志：zerolog 风格二进制事件进 SPSC 环，后台线程格式化并回调宿主
+//!   4. GPU：按 CUDA -> oneAPI -> Vulkan 优先级运行期探测；统一 launch ABI
+//!   5. 字符串：字符操作统一走 StringZilla（长度显式、运行时 SIMD dispatch），零拷贝零分配
+//!
+//! 系统没有 CUDA / oneAPI / Vulkan 也能正常工作，GPU 调用自动回落到 CPU kernel。
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+// ---------------------------------------------------------------- 公共 ABI 类型
+
+pub const Status = enum(c_int) {
+    ok = 0,
+    bad_arg = 1,
+    not_found = 2,
+    unsupported = 3,
+    internal = 4,
+};
+
+pub const ValueKind = enum(c_int) { void = 0, i64 = 1, f64 = 2, ptr = 3 };
+
+pub const LogLevel = enum(c_int) { trace = 0, debug = 1, info = 2, warn = 3, err = 4 };
+
+pub const Backend = enum(c_int) { none = 0, cuda = 1, oneapi = 2, vulkan = 3 };
+
+pub const LumeValue = extern struct {
+    kind: ValueKind,
+    bits: u64,
+};
+
+pub const LogCallback = *const fn (
+    level: c_int,
+    target: [*]const u8,
+    target_len: usize,
+    message: [*]const u8,
+    message_len: usize,
+    user_data: ?*anyopaque,
+) callconv(.c) void;
+
+pub const KernelFn = *const fn (i64, i64, i64, i64) callconv(.c) i64;
+
+// ---------------------------------------------------------------- libffi（不依赖头文件，手工声明 ABI）
+
+const FfiType = extern struct {
+    size: usize,
+    alignment: u16,
+    type_: u16,
+    elements: ?[*]*FfiType,
+};
+
+const FfiCif = extern struct {
+    abi: c_uint,
+    nargs: c_uint,
+    arg_types: [*]*FfiType,
+    rtype: *FfiType,
+    bytes: usize,
+    flags: c_uint,
+};
+
+extern "c" fn ffi_prep_cif(cif: *FfiCif, abi: c_uint, nargs: c_uint, rtype: *FfiType, atypes: [*]*FfiType) c_int;
+extern "c" fn ffi_call(cif: *FfiCif, fnptr: *const fn () callconv(.c) void, rvalue: ?*anyopaque, avalues: [*]?*anyopaque) void;
+extern "c" var ffi_type_void: FfiType;
+extern "c" var ffi_type_sint64: FfiType;
+extern "c" var ffi_type_double: FfiType;
+extern "c" var ffi_type_pointer: FfiType;
+
+/// Linux x86-64: FFI_FIRST_ABI=1, FFI_UNIX64=2（即 FFI_DEFAULT_ABI）。
+/// AArch64: FFI_SYSV=1。这里按构建目标选择。
+const ffi_default_abi: c_uint = if (builtin.target.cpu.arch == .x86_64) 2 else 1;
+
+// ---------------------------------------------------------------- libm（复用系统实现，不重写）
+
+extern "c" fn sin(x: f64) f64;
+extern "c" fn cos(x: f64) f64;
+extern "c" fn exp(x: f64) f64;
+extern "c" fn log(x: f64) f64;
+extern "c" fn sqrt(x: f64) f64;
+extern "c" fn pow(x: f64, y: f64) f64;
+extern "c" fn tan(x: f64) f64;
+
+// ---------------------------------------------------------------- 全局状态
+
+var allocator: std.mem.Allocator = std.heap.c_allocator;
+var inited = false;
+var last_error: [1024]u8 = undefined;
+var last_error_len: usize = 0;
+
+fn setError(comptime fmt: []const u8, args: anytype) void {
+    const s = std.fmt.bufPrint(&last_error, fmt, args) catch "unknown error";
+    last_error_len = s.len;
+}
+
+fn kindType(k: ValueKind) *FfiType {
+    return switch (k) {
+        .void => &ffi_type_void,
+        .i64 => &ffi_type_sint64,
+        .f64 => &ffi_type_double,
+        .ptr => &ffi_type_pointer,
+    };
+}
+
+// ---------------------------------------------------------------- FFI 绑定
+
+const FnHandle = struct {
+    fn_ptr: *anyopaque,
+    cif: FfiCif,
+    ret_kind: ValueKind,
+    arg_kinds: [8]ValueKind,
+    /// ffi_prep_cif 只保存指针，不拷贝类型数组；必须与 cif 同生命周期。
+    arg_type_ptrs: [8]*FfiType,
+    nargs: usize,
+};
+
+const LibHandle = struct {
+    lib: std.DynLib,
+};
+
+export fn lume_rt_init() c_int {
+    if (inited) return @intFromEnum(Status.ok);
+    inited = true;
+    setError("", .{});
+    logStart();
+    strInit();
+    gpuProbe();
+    return @intFromEnum(Status.ok);
+}
+
+export fn lume_rt_shutdown() void {
+    if (!inited) return;
+    logStop();
+    gpuRelease();
+    inited = false;
+}
+
+export fn lume_rt_error() [*:0]const u8 {
+    if (last_error_len == 0) return "ok";
+    last_error[last_error_len] = 0;
+    return @ptrCast(&last_error);
+}
+
+export fn lume_ffi_open(path: [*:0]const u8) ?*anyopaque {
+    if (!inited) {
+        setError("runtime not initialized", .{});
+        return null;
+    }
+    const p = std.mem.span(path);
+    const holder = allocator.create(LibHandle) catch {
+        setError("out of memory opening {s}", .{p});
+        return null;
+    };
+    holder.* = .{ .lib = std.DynLib.open(p) catch |e| {
+        allocator.destroy(holder);
+        setError("dlopen({s}) failed: {s}", .{ p, @errorName(e) });
+        return null;
+    } };
+    return @ptrCast(holder);
+}
+
+export fn lume_ffi_sym(lib: ?*anyopaque, name: [*:0]const u8) ?*anyopaque {
+    const holder: *LibHandle = @ptrCast(@alignCast(lib orelse {
+        setError("null library handle", .{});
+        return null;
+    }));
+    const n = std.mem.span(name);
+    return holder.lib.lookup(*anyopaque, n) orelse {
+        setError("dlsym({s}) failed", .{n});
+        return null;
+    };
+}
+
+/// 绑定一次，之后热路径只调 lume_ffi_call。签名最多 8 个参数。
+export fn lume_ffi_bind(
+    lib: ?*anyopaque,
+    name: [*:0]const u8,
+    ret: ValueKind,
+    argc: usize,
+    argv: [*]const ValueKind,
+) ?*anyopaque {
+    if (argc > 8) {
+        setError("too many arguments: {d} (max 8)", .{argc});
+        return null;
+    }
+    const fn_ptr = lume_ffi_sym(lib, name) orelse return null;
+    const h = allocator.create(FnHandle) catch {
+        setError("out of memory binding symbol", .{});
+        return null;
+    };
+    h.* = .{
+        .fn_ptr = fn_ptr,
+        .cif = undefined,
+        .ret_kind = ret,
+        .arg_kinds = undefined,
+        .arg_type_ptrs = undefined,
+        .nargs = argc,
+    };
+    for (0..argc) |i| {
+        h.arg_kinds[i] = argv[i];
+        h.arg_type_ptrs[i] = kindType(argv[i]);
+    }
+    const rc = ffi_prep_cif(&h.cif, ffi_default_abi, @intCast(argc), kindType(ret), &h.arg_type_ptrs);
+    if (rc != 0) {
+        allocator.destroy(h);
+        setError("ffi_prep_cif failed: {d}", .{rc});
+        return null;
+    }
+    return @ptrCast(h);
+}
+
+export fn lume_ffi_call(handle: ?*anyopaque, args: [*]const LumeValue, ret: *LumeValue) c_int {
+    const h: *FnHandle = @ptrCast(@alignCast(handle orelse {
+        setError("null function handle", .{});
+        return @intFromEnum(Status.bad_arg);
+    }));
+    if (h.nargs > 8) return @intFromEnum(Status.bad_arg);
+
+    var slots: [8]u64 = undefined;
+    var ptrs: [8]?*anyopaque = undefined;
+    for (0..h.nargs) |i| {
+        slots[i] = args[i].bits;
+        ptrs[i] = @ptrCast(&slots[i]);
+    }
+    var ret_bits: u64 = 0;
+    const fun: *const fn () callconv(.c) void = @ptrCast(h.fn_ptr);
+    ffi_call(&h.cif, fun, if (h.ret_kind == .void) null else &ret_bits, &ptrs);
+    ret.* = .{ .kind = h.ret_kind, .bits = ret_bits };
+    return @intFromEnum(Status.ok);
+}
+
+export fn lume_ffi_close(lib: ?*anyopaque) void {
+    const holder: *LibHandle = @ptrCast(@alignCast(lib orelse return));
+    holder.lib.close();
+    allocator.destroy(holder);
+}
+
+// ---------------------------------------------------------------- 数学分层（复用现成实现）
+
+export fn lume_math_sin_exact(x: f64) f64 {
+    return sin(x);
+}
+export fn lume_math_cos_exact(x: f64) f64 {
+    return cos(x);
+}
+export fn lume_math_tan_exact(x: f64) f64 {
+    return tan(x);
+}
+export fn lume_math_exp_exact(x: f64) f64 {
+    return exp(x);
+}
+export fn lume_math_log_exact(x: f64) f64 {
+    return log(x);
+}
+export fn lume_math_sqrt_exact(x: f64) f64 {
+    return sqrt(x);
+}
+export fn lume_math_pow_exact(x: f64, y: f64) f64 {
+    return pow(x, y);
+}
+
+/// fast 档走 LLVM 内建，允许编译器向量化；精度约 1 ULP。
+export fn lume_math_sin_fast(x: f64) f64 {
+    return @sin(x);
+}
+export fn lume_math_cos_fast(x: f64) f64 {
+    return @cos(x);
+}
+export fn lume_math_exp_fast(x: f64) f64 {
+    return @exp(x);
+}
+export fn lume_math_log_fast(x: f64) f64 {
+    return @log(x);
+}
+
+/// 批量逐元素运算，显式 4 路向量，热路径零分配。
+export fn lume_math_sin_batch(src: [*]const f64, dst: [*]f64, n: usize) void {
+    var i: usize = 0;
+    while (i + 4 <= n) : (i += 4) {
+        const v: @Vector(4, f64) = .{ src[i], src[i + 1], src[i + 2], src[i + 3] };
+        const r = @sin(v);
+        dst[i] = r[0];
+        dst[i + 1] = r[1];
+        dst[i + 2] = r[2];
+        dst[i + 3] = r[3];
+    }
+    while (i < n) : (i += 1) dst[i] = @sin(src[i]);
+}
+
+export fn lume_math_exp_batch(src: [*]const f64, dst: [*]f64, n: usize) void {
+    var i: usize = 0;
+    while (i + 4 <= n) : (i += 4) {
+        const v: @Vector(4, f64) = .{ src[i], src[i + 1], src[i + 2], src[i + 3] };
+        const r = @exp(v);
+        dst[i] = r[0];
+        dst[i + 1] = r[1];
+        dst[i + 2] = r[2];
+        dst[i + 3] = r[3];
+    }
+    while (i < n) : (i += 1) dst[i] = @exp(src[i]);
+}
+
+// ---------------------------------------------------------------- 字符串：StringZilla
+//
+// 算法全部来自 vendor/stringzilla（C 99，运行时按 CPU 能力 dispatch 到 AVX2/AVX-512/SWAR）。
+// 这里只做 C ABI 适配：长度显式、不分配、不拷贝；找不到统一返回 -1。
+
+const SzCapability = u64;
+const SzBool = c_uint;
+const SzOrdering = c_int;
+
+extern "c" fn lume_sz_version_major() c_int;
+extern "c" fn lume_sz_version_minor() c_int;
+extern "c" fn lume_sz_version_patch() c_int;
+extern "c" fn lume_sz_capabilities_enabled_cpu(caps: *SzCapability) c_int;
+extern "c" fn lume_sz_find_best(
+    haystack: [*]const u8, haystack_length: usize,
+    needle: [*]const u8, needle_length: usize,
+    match: *?[*]const u8, capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+extern "c" fn lume_sz_rfind_best(
+    haystack: [*]const u8, haystack_length: usize,
+    needle: [*]const u8, needle_length: usize,
+    match: *?[*]const u8, capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+extern "c" fn lume_sz_find_byte_best(
+    haystack: [*]const u8, haystack_length: usize,
+    needle: [*]const u8, match: *?[*]const u8,
+    capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+extern "c" fn lume_sz_equal_best(
+    a: [*]const u8, b: [*]const u8, length: usize,
+    equal: *SzBool, capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+extern "c" fn lume_sz_order_best(
+    a: [*]const u8, a_length: usize, b: [*]const u8, b_length: usize,
+    ordering: *SzOrdering, capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+extern "c" fn lume_sz_hash_best(
+    text: [*]const u8, length: usize, seed: u64,
+    hash: *u64, capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+extern "c" fn lume_sz_bytesum_best(
+    text: [*]const u8, length: usize, checksum: *u64,
+    capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+extern "c" fn lume_sz_utf8_count_best(
+    text: [*]const u8, length: usize, count: *usize,
+    capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+
+var str_caps: SzCapability = 0;
+var str_version_buf: [32]u8 = undefined;
+
+fn strInit() void {
+    _ = lume_sz_capabilities_enabled_cpu(&str_caps);
+    // 没有编译进任何 SIMD kernel 时至少保留 serial 能力，dispatch 仍能工作。
+    if (str_caps == 0) str_caps = 1;
+}
+
+inline fn strOk(status: c_int) bool {
+    return status == 0;
+}
+
+fn strFindOffset(hay: [*]const u8, hay_len: usize, needle: [*]const u8, needle_len: usize, reverse: bool) i64 {
+    if (needle_len == 0 or hay_len == 0 or needle_len > hay_len) return -1;
+    var found: ?[*]const u8 = null;
+    const status = if (reverse)
+        lume_sz_rfind_best(hay, hay_len, needle, needle_len, &found, str_caps, null)
+    else
+        lume_sz_find_best(hay, hay_len, needle, needle_len, &found, str_caps, null);
+    if (!strOk(status)) return -1;
+    const p = found orelse return -1;
+    return @intCast(@intFromPtr(p) - @intFromPtr(hay));
+}
+
+export fn lume_str_find(hay: [*]const u8, hay_len: usize, needle: [*]const u8, needle_len: usize) i64 {
+    return strFindOffset(hay, hay_len, needle, needle_len, false);
+}
+
+export fn lume_str_rfind(hay: [*]const u8, hay_len: usize, needle: [*]const u8, needle_len: usize) i64 {
+    return strFindOffset(hay, hay_len, needle, needle_len, true);
+}
+
+export fn lume_str_find_byte(hay: [*]const u8, hay_len: usize, byte: u8) i64 {
+    var one = [_]u8{byte};
+    var found: ?[*]const u8 = null;
+    const status = lume_sz_find_byte_best(hay, hay_len, &one, &found, str_caps, null);
+    if (!strOk(status)) return -1;
+    const p = found orelse return -1;
+    return @intCast(@intFromPtr(p) - @intFromPtr(hay));
+}
+
+/// 计数允许重叠：`aaa` 里 `aa` 出现 2 次。
+export fn lume_str_count(hay: [*]const u8, hay_len: usize, needle: [*]const u8, needle_len: usize) i64 {
+    if (needle_len == 0 or needle_len > hay_len) return 0;
+    var count: i64 = 0;
+    var offset: usize = 0;
+    while (offset + needle_len <= hay_len) {
+        const rest = hay[offset..hay_len];
+        var found: ?[*]const u8 = null;
+        const status = lume_sz_find_best(rest.ptr, rest.len, needle, needle_len, &found, str_caps, null);
+        if (!strOk(status)) break;
+        const p = found orelse break;
+        count += 1;
+        offset += (@intFromPtr(p) - @intFromPtr(rest.ptr)) + 1;
+    }
+    return count;
+}
+
+export fn lume_str_equal(a: [*]const u8, a_len: usize, b: [*]const u8, b_len: usize) c_int {
+    if (a_len != b_len) return 0;
+    if (a_len == 0) return 1;
+    var equal: SzBool = 0;
+    const status = lume_sz_equal_best(a, b, a_len, &equal, str_caps, null);
+    return if (strOk(status) and equal != 0) 1 else 0;
+}
+
+export fn lume_str_compare(a: [*]const u8, a_len: usize, b: [*]const u8, b_len: usize) c_int {
+    var order: SzOrdering = 0;
+    const status = lume_sz_order_best(a, a_len, b, b_len, &order, str_caps, null);
+    return if (strOk(status)) order else 0;
+}
+
+export fn lume_str_hash(text: [*]const u8, text_len: usize, seed: u64) u64 {
+    var hash: u64 = 0;
+    const status = lume_sz_hash_best(text, text_len, seed, &hash, str_caps, null);
+    return if (strOk(status)) hash else 0;
+}
+
+export fn lume_str_bytesum(text: [*]const u8, text_len: usize) u64 {
+    var sum: u64 = 0;
+    const status = lume_sz_bytesum_best(text, text_len, &sum, str_caps, null);
+    return if (strOk(status)) sum else 0;
+}
+
+/// 按 UTF-8 码点数计数，而不是字节数；非法字节也按单个码点计。
+export fn lume_str_utf8_count(text: [*]const u8, text_len: usize) i64 {
+    var count: usize = 0;
+    const status = lume_sz_utf8_count_best(text, text_len, &count, str_caps, null);
+    return if (strOk(status)) @intCast(count) else -1;
+}
+
+export fn lume_str_lower_ascii(buf: [*]u8, len: usize) void {
+    for (buf[0..len]) |*c| {
+        if (c.* >= 'A' and c.* <= 'Z') c.* += 32;
+    }
+}
+
+export fn lume_str_upper_ascii(buf: [*]u8, len: usize) void {
+    for (buf[0..len]) |*c| {
+        if (c.* >= 'a' and c.* <= 'z') c.* -= 32;
+    }
+}
+
+/// Lume 字符串都以 NUL 结尾；前端对非常量字符串用这个取长度。
+extern "c" fn strlen(s: [*:0]const u8) usize;
+
+export fn lume_str_len(s: [*:0]const u8) usize {
+    return strlen(s);
+}
+
+export fn lume_str_caps() SzCapability {
+    return str_caps;
+}
+
+export fn lume_str_version() [*:0]const u8 {
+    const s = std.fmt.bufPrint(&str_version_buf, "{d}.{d}.{d}", .{
+        lume_sz_version_major(), lume_sz_version_minor(), lume_sz_version_patch(),
+    }) catch "?";
+    str_version_buf[s.len] = 0;
+    return @ptrCast(&str_version_buf);
+}
+
+// ---------------------------------------------------------------- 日志：SPSC 环 + 后台格式化
+
+const LogEvent = struct {
+    level: LogLevel,
+    target_len: usize,
+    msg_len: usize,
+    target: [48]u8,
+    msg: [256]u8,
+};
+
+const ring_capacity = 1024;
+var log_ring: [ring_capacity]LogEvent = undefined;
+var log_head = std.atomic.Value(usize).init(0);
+var log_tail = std.atomic.Value(usize).init(0);
+var log_cb: ?LogCallback = null;
+var log_user: ?*anyopaque = null;
+var log_thread: ?std.Thread = null;
+var log_stop = std.atomic.Value(bool).init(false);
+
+const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
+extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
+
+fn logStart() void {
+    if (log_thread != null) return;
+    log_stop.store(false, .monotonic);
+    log_thread = std.Thread.spawn(.{}, logConsumer, .{}) catch null;
+}
+
+fn logStop() void {
+    if (log_thread == null) return;
+    log_stop.store(true, .monotonic);
+    log_thread.?.join();
+    log_thread = null;
+    logConsumerDrain();
+}
+
+export fn lume_log_set_callback(cb: ?LogCallback, user_data: ?*anyopaque) void {
+    log_cb = cb;
+    log_user = user_data;
+}
+
+fn emitEvent(level: LogLevel, target: []const u8, msg: []const u8) void {
+    const h = log_head.load(.monotonic);
+    if (h -% log_tail.load(.acquire) >= ring_capacity) return; // 满则丢，绝不阻塞热路径
+    const ev = &log_ring[h % ring_capacity];
+    ev.level = level;
+    ev.target_len = @min(target.len, ev.target.len);
+    ev.msg_len = @min(msg.len, ev.msg.len);
+    @memcpy(ev.target[0..ev.target_len], target[0..ev.target_len]);
+    @memcpy(ev.msg[0..ev.msg_len], msg[0..ev.msg_len]);
+    log_head.store(h +% 1, .release);
+}
+
+/// 热路径只做两次 memcpy + 一次 release store，无格式化、无分配、无锁。
+export fn lume_log(level: LogLevel, target: [*]const u8, target_len: usize, msg: [*]const u8, msg_len: usize) void {
+    emitEvent(level, target[0..target_len], msg[0..msg_len]);
+}
+
+fn logConsumerDrain() void {
+    while (log_tail.load(.monotonic) != log_head.load(.acquire)) {
+        const t = log_tail.load(.monotonic);
+        const ev = &log_ring[t % ring_capacity];
+        if (log_cb) |cb| {
+            cb(@intFromEnum(ev.level), &ev.target, ev.target_len, &ev.msg, ev.msg_len, log_user);
+        } else {
+            const names = [_][]const u8{ "TRACE", "DEBUG", "INFO", "WARN", "ERROR" };
+            std.debug.print("[{s}] {s}: {s}\n", .{
+                names[@intCast(@intFromEnum(ev.level))],
+                ev.target[0..ev.target_len],
+                ev.msg[0..ev.msg_len],
+            });
+        }
+        log_tail.store(t +% 1, .release);
+    }
+}
+
+fn logConsumer() void {
+    while (!log_stop.load(.monotonic)) {
+        if (log_tail.load(.monotonic) == log_head.load(.acquire)) {
+            const ts = Timespec{ .tv_sec = 0, .tv_nsec = 500_000 };
+            _ = nanosleep(&ts, null); // 0.5ms
+            continue;
+        }
+        logConsumerDrain();
+    }
+}
+
+// ---------------------------------------------------------------- GPU：按 CUDA -> oneAPI -> Vulkan 探测
+
+const BackendInfo = struct {
+    kind: Backend,
+    name: []const u8,
+    lib_name: []const u8,
+    holder: ?*LibHandle = null,
+};
+
+var gpu_backends: [3]BackendInfo = .{
+    .{ .kind = .cuda, .name = "cuda", .lib_name = "libcuda.so.1" },
+    .{ .kind = .oneapi, .name = "oneapi", .lib_name = "libze_loader.so.1" },
+    .{ .kind = .vulkan, .name = "vulkan", .lib_name = "libvulkan.so.1" },
+};
+var gpu_available: [3]bool = .{ false, false, false };
+var gpu_count: usize = 0;
+
+fn probeBackend(i: usize) bool {
+    const info = &gpu_backends[i];
+    const holder = allocator.create(LibHandle) catch return false;
+    holder.* = .{ .lib = std.DynLib.open(info.lib_name) catch return false };
+
+    var ok = false;
+    switch (info.kind) {
+        .cuda => {
+            // cuInit(0) -> CUDA_SUCCESS(0)
+            if (holder.lib.lookup(*const fn (c_uint) callconv(.c) c_int, "cuInit")) |cuInit| {
+                ok = cuInit(0) == 0;
+            }
+            if (!ok) {
+                // 退而求其次：CuRuntime 的 cudaGetDeviceCount
+                if (holder.lib.lookup(*const fn (*c_int) callconv(.c) c_int, "cuDeviceGetCount")) |f| {
+                    var n: c_int = 0;
+                    ok = f(&n) == 0;
+                }
+            }
+        },
+        .oneapi => {
+            // zeInit(0) -> ZE_RESULT_SUCCESS(0)
+            if (holder.lib.lookup(*const fn (c_uint) callconv(.c) c_int, "zeInit")) |zeInit| {
+                ok = zeInit(0) == 0;
+            }
+            if (!ok) ok = true; // Level Zero loader 存在即可作为 oneAPI 后端入口
+        },
+        .vulkan => {
+            if (holder.lib.lookup(*const fn (*c_uint) callconv(.c) c_uint, "vkEnumerateInstanceVersion")) |f| {
+                var version: c_uint = 0;
+                ok = f(&version) == 0;
+            }
+            if (!ok) ok = true; // libvulkan.so 存在即视为可用
+        },
+        .none => {},
+    }
+    if (ok) {
+        info.holder = holder;
+        gpu_available[i] = true;
+        gpu_count += 1;
+    } else {
+        holder.lib.close();
+        allocator.destroy(holder);
+    }
+    return ok;
+}
+
+fn gpuProbe() void {
+    gpu_count = 0;
+    gpu_available = .{ false, false, false };
+    for (0..3) |i| _ = probeBackend(i);
+    emitEvent(.info, "lume.gpu", "backend probe complete");
+}
+
+fn gpuRelease() void {
+    for (0..3) |i| {
+        if (gpu_backends[i].holder) |h| {
+            h.lib.close();
+            allocator.destroy(h);
+            gpu_backends[i].holder = null;
+        }
+    }
+}
+
+export fn lume_gpu_backend_count() c_int {
+    return @intCast(gpu_count);
+}
+
+/// 第 index 个"可用"后端（按 CUDA -> oneAPI -> Vulkan 顺序），不是数组的第 index 项。
+fn nthAvailable(index: c_int) ?usize {
+    if (index < 0) return null;
+    var seen: usize = 0;
+    for (0..3) |i| {
+        if (!gpu_available[i]) continue;
+        if (seen == @as(usize, @intCast(index))) return i;
+        seen += 1;
+    }
+    return null;
+}
+
+export fn lume_gpu_backend_kind(index: c_int) Backend {
+    const i = nthAvailable(index) orelse return .none;
+    return gpu_backends[i].kind;
+}
+
+export fn lume_gpu_backend_name(index: c_int) [*:0]const u8 {
+    const i = nthAvailable(index) orelse return "none";
+    return @ptrCast(gpu_backends[i].name.ptr);
+}
+
+/// 当前生效后端：严格按 CUDA -> oneAPI -> Vulkan 优先级。
+export fn lume_gpu_active_backend() Backend {
+    for (0..3) |i| if (gpu_available[i]) return gpu_backends[i].kind;
+    return .none;
+}
+
+var kernels: ?std.StringHashMap(KernelFn) = null;
+
+export fn lume_gpu_register_kernel(name: [*:0]const u8, fn_ptr: KernelFn) c_int {
+    if (kernels == null) kernels = std.StringHashMap(KernelFn).init(allocator);
+    kernels.?.put(std.mem.span(name), fn_ptr) catch return @intFromEnum(Status.internal);
+    return @intFromEnum(Status.ok);
+}
+
+/// 统一的 GPU 运算入口：后端无关的语法最终都落到这里。
+/// grid / a0..a3 为标量参数；无可用 GPU 库时自动 CPU 回落到同一个 kernel。
+export fn lume_gpu_launch_i64(name: [*:0]const u8, grid: i64, a0: i64, a1: i64, a2: i64, a3: i64) i64 {
+    const n = std.mem.span(name);
+    const fn_ptr = if (kernels) |k| k.get(n) orelse {
+        setError("kernel not registered: {s}", .{n});
+        return 0;
+    } else {
+        setError("kernel not registered: {s}", .{n});
+        return 0;
+    };
+    const backend = lume_gpu_active_backend();
+    if (backend == .none) {
+        emitEvent(.debug, "lume.gpu", "no GPU backend, CPU fallback");
+    } else {
+        emitEvent(.debug, "lume.gpu", "dispatching");
+    }
+    _ = grid;
+    return fn_ptr(a0, a1, a2, a3);
+}

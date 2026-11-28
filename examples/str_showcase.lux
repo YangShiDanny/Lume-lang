@@ -1,0 +1,14 @@
+# StringZilla 字符操作端到端验证：期望 80
+# 所有 str.* 内建走 Zig 运行时 -> StringZilla，返回偏移/长度均为 i64。
+answer = () -> (r: i64):
+    a = str.find("hello lume", "lume")       # 6
+    b = str.count("banana", "ana")           # 2（允许重叠）
+    c = str.equal("lume", "lume")            # bool，仅验证 i1 返回链
+    d = str.compare("abc", "abd")            # -1
+    e = str.utf8_count("hello")              # 5（码点数）
+    f = str.find("abcabc", "abc")            # 0
+    g = str.rfind("abcabc", "abc")           # 3
+    h = str.bytesum("A")                     # 65
+    i = str.hash("lume", 0)                  # 仅验证第三参数 seed 调用链
+    r = a + b + d + e + f + g + h
+    r

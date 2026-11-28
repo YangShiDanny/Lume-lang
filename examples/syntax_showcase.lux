@@ -1,0 +1,72 @@
+# syntax.md v0.1 全语法覆盖样例
+# 用于 lex -> parse -> analyze -> emit 四阶段验收
+
+@repr(C)
+struct Vec3:
+    x: i64
+    y: i64
+    z: i64
+
+@c_abi
+putchar = (c: i64) -> (r: i64)
+
+PI = 3.14159
+var counter = 0
+let ratio: f64 = 1.5
+
+# 单表达式糖
+add = (a: i64, b: i64) -> a + b
+
+# 多语句 + 返回槽 + 闭区间 Range + 早期 return
+sum_to = (n: i64) -> (total: i64):
+    total = 0
+    for i in 0..=n:
+        total = total + i
+    return total
+
+# if / else if / else + 一元负号
+classify = (x: i64) -> (label: i64):
+    label = if x > 0:
+        1
+    else if x < 0:
+        -1
+    else:
+        0
+    label
+
+# match：整数字面量 + 布尔字面量 + 通配
+pick = (flag: bool, n: i64) -> (r: i64):
+    r = match n:
+        0 => 10
+        1 => 20
+        _ => 30
+    r
+
+# struct 构造 + 字段访问
+make_vec = () -> (v: Vec3):
+    v = Vec3 { x: 1, y: 2, z: 3 }
+    v
+
+show = () -> (r: i64):
+    p = Vec3 { x: 1, y: 2, z: 3 }
+    r = p.x
+    r
+
+# 块表达式
+blocky = () -> (r: i64):
+    r = :
+        a = 1
+        b = 2
+        a + b
+    r
+
+# 效果标注 !io
+load = (path: str) -> (content: str) !io:
+    read_file(path)
+
+# @gpu.kernel + !gpu
+@gpu.kernel
+saxpy = (n: i64, a: f64) -> () !gpu:
+    i = thread_id()
+    if i < n:
+        putchar(i)

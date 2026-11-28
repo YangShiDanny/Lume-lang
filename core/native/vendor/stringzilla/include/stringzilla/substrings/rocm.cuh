@@ -1,0 +1,1049 @@
+/**
+ *  @file include/stringzilla/substrings/rocm.cuh
+ *  @author Ash Vardanian
+ *  @date October 3, 2026
+ *  @brief ROCm host side of multi-pattern search: the arena a round runs out of, the launches that
+ *      walk, cover, rewrite and score, and the @c _rocm exports, over the kernels of
+ *      <tt>substrings/simt.cuh</tt>.
+ *
+ *  No compute verb joins the stream. Every size a launch needs is either fixed when the engine is
+ *  built - the chunk and match budgets - or derived on the device from one the host never sees, and
+ *  what a round discovered reaches the caller through @c sz_substrings_report_t after the caller's
+ *  own join. When a round outruns its match budget the gather, the cover, the compaction and the
+ *  boundaries kernel each retire at their first instruction, so an output is left untouched and
+ *  never holds a truncated answer.
+ *
+ *  AMD devices group no blocks into clusters, so BM25 scoring walks each haystack with one block.
+ *
+ *  @sa include/stringzilla/substrings/simt.cuh
+ *  @sa include/stringzilla/substrings/cuda.cuh
+ */
+#ifndef STRINGZILLA_SUBSTRINGS_ROCM_CUH_
+#define STRINGZILLA_SUBSTRINGS_ROCM_CUH_
+
+#include "stringzilla/rocm.cuh"
+#include "stringzilla/substrings/kernels.cuh"
+
+#if STRINGZILLA_ARCH_ROCM_
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#pragma region Host Plumbing
+
+/** Blocks one launch covers the device with, per multiprocessor, when the work is grid-strided. */
+enum { sz_substrings_blocks_per_multiprocessor_rocm_k = 8 };
+
+/** Whether the caller reads the emitted matches, or only the boundaries the sizing
+ *  walk already scanned. */
+typedef enum sz_substrings_matches_rocm_t {
+
+    /** Counting under an overlapping policy: the scanned chunk slots are the whole answer. */
+    sz_substrings_matches_unneeded_rocm_k = 0,
+
+    /** Finding, rewriting, or any cover: the list has to exist before anything can read
+     *  or thin it. */
+    sz_substrings_matches_needed_rocm_k = 1,
+
+    /** Marking under any policy: each chunk stops at its first match, and its slot says whether a
+     *  match exists, which a cover never changes. */
+    sz_substrings_matches_first_rocm_k = 2,
+} sz_substrings_matches_rocm_t;
+
+/** One lane per haystack marks whether its boundaries enclose a match, with HIP's ballot. */
+static __global__ void __launch_bounds__(sz_substrings_threads_per_block_simt_k)
+    sz_substrings_contains_rocm_kernel_(sz_size_t const *haystack_offsets, sz_u1x8_t *contained, sz_size_t count) {
+    sz_substrings_contains_simt_(haystack_offsets, contained, count, sz_lanes_ballot_rocm_);
+}
+
+/** The walk kernel of @p engine's case sensitivity, the one keeping matches when @p keeping. */
+STRINGZILLA_INLINE void const *sz_substrings_walk_kernel_rocm_(sz_substrings_engine_t const *engine,
+                                                               sz_bool_t keeping) {
+    if (engine->case_sensitivity == sz_uncased_k)
+        return keeping ? (void const *)sz_substrings_keep_uncased_simt_kernel_
+                       : (void const *)sz_substrings_walk_uncased_simt_kernel_;
+    return keeping ? (void const *)sz_substrings_keep_cased_simt_kernel_
+                   : (void const *)sz_substrings_walk_cased_simt_kernel_;
+}
+
+/** The walk kernel of @p engine's case sensitivity that stops each chunk at its first match. */
+STRINGZILLA_INLINE void const *sz_substrings_mark_kernel_rocm_(sz_substrings_engine_t const *engine) {
+    return engine->case_sensitivity == sz_uncased_k ? (void const *)sz_substrings_mark_uncased_simt_kernel_
+                                                    : (void const *)sz_substrings_mark_cased_simt_kernel_;
+}
+
+/** The walk kernel of @p engine's case sensitivity that tallies a scoring round's pairs. */
+STRINGZILLA_INLINE void const *sz_substrings_pairs_kernel_rocm_(sz_substrings_engine_t const *engine) {
+    return engine->case_sensitivity == sz_uncased_k ? (void const *)sz_substrings_pairs_uncased_simt_kernel_
+                                                    : (void const *)sz_substrings_pairs_cased_simt_kernel_;
+}
+
+/** Words of the acceptance bitmap, one bit per double-array slot. */
+STRINGZILLA_CONSTEXPR sz_size_t sz_substrings_accepts_words_rocm_(sz_substrings_engine_t const *engine) {
+    return sz_size_divide_round_up(engine->slots_count, 32);
+}
+
+/** Multiprocessors on the current device, or one when the driver will not say, since chunk widths
+ *  divide by what this scales. */
+STRINGZILLA_INLINE sz_size_t sz_substrings_multiprocessors_rocm_(void) {
+    sz_size_t const multiprocessors = sz_device_multiprocessors_rocm_();
+    return sz_max_of_two(multiprocessors, (sz_size_t)1);
+}
+
+/** Blocks of @p kernel this device holds resident per multiprocessor at @p shared_bytes
+ *  of dynamic shared, and never fewer than one. */
+STRINGZILLA_INLINE sz_size_t sz_substrings_resident_blocks_rocm_(void const *kernel, sz_size_t shared_bytes) {
+    sz_size_t const blocks = sz_resident_blocks_rocm_(kernel, sz_substrings_threads_per_block_simt_k, shared_bytes);
+    return sz_max_of_two(blocks, (sz_size_t)1);
+}
+
+/** Threads the walk keeps resident across the whole device, which is what a chunk width
+ *  is derived from. */
+STRINGZILLA_INLINE sz_size_t sz_substrings_resident_threads_rocm_(void const *kernel, sz_size_t shared_bytes) {
+    return sz_substrings_multiprocessors_rocm_() * sz_substrings_resident_blocks_rocm_(kernel, shared_bytes) *
+           sz_substrings_threads_per_block_simt_k;
+}
+
+/**
+ *  @brief Grid for a grid-strided kernel over @p items, covering the device without
+ *      exceeding the work.
+ *
+ *  Capped at what @p kernel actually keeps resident rather than at a fixed
+ *  blocks-per-multiprocessor guess, since a kernel's residency moves with its registers and its
+ *  dynamic shared memory.
+ */
+STRINGZILLA_INLINE unsigned sz_substrings_grid_for_rocm_(void const *kernel, sz_size_t shared_bytes, sz_size_t items) {
+    sz_size_t blocks = sz_size_divide_round_up(items, sz_substrings_threads_per_block_simt_k);
+    sz_size_t const covering = sz_substrings_multiprocessors_rocm_() *
+                               sz_substrings_resident_blocks_rocm_(kernel, shared_bytes);
+    if (blocks == 0) blocks = 1;
+    return (unsigned)sz_min_of_two(blocks, covering);
+}
+
+/** Grid for the flat helper kernels, none of which takes dynamic shared memory. */
+STRINGZILLA_INLINE unsigned sz_substrings_grid_rocm_(sz_size_t items) {
+    sz_size_t blocks = sz_size_divide_round_up(items, sz_substrings_threads_per_block_simt_k);
+    sz_size_t const covering = sz_substrings_multiprocessors_rocm_() * sz_substrings_blocks_per_multiprocessor_rocm_k;
+    if (blocks == 0) blocks = 1;
+    return (unsigned)sz_min_of_two(blocks, covering);
+}
+
+/** Launches @p kernel over @p blocks blocks of the tier's fixed block size, on @p stream. */
+STRINGZILLA_INLINE sz_status_t sz_substrings_launch_rocm_(void const *kernel, unsigned blocks, void **arguments,
+                                                          sz_size_t shared_bytes, sz_stream_t stream) {
+    dim3 grid, block;
+    grid.x = blocks, grid.y = 1, grid.z = 1;
+    block.x = sz_substrings_threads_per_block_simt_k, block.y = 1, block.z = 1;
+    return sz_launch_rocm_(kernel, grid, block, arguments, shared_bytes, stream);
+}
+
+/** Tiles the tier's fixed block size covers @p count elements in. */
+STRINGZILLA_INLINE sz_size_t sz_substrings_tiles_rocm_(sz_size_t count) {
+    return sz_size_divide_round_up(count, sz_substrings_threads_per_block_simt_k);
+}
+
+/** How many hot rows a kernel may stage in shared memory. */
+typedef enum sz_substrings_staging_rocm_t {
+
+    /** All of the hot tier or none of it: the walk pays no bounds test for a prefix
+     *  most steps miss. */
+    sz_substrings_stage_whole_rocm_k = 0,
+
+    /** The longest prefix that fits beside the reservation, for a kernel that shares
+     *  its memory anyway. */
+    sz_substrings_stage_prefix_rocm_k = 1,
+} sz_substrings_staging_rocm_t;
+
+/**
+ *  @brief Hot rows one block of @p kernel stages beside @p reserved_bytes of its own
+ *      dynamic shared memory.
+ *
+ *  Rows are staged only while they displace no resident block: the walk is latency-bound, so
+ *  wavefronts are worth more than rows. The ceiling is the block's default, since raising it
+ *  needs @c hipFuncSetAttribute per kernel, and the runtime rejects outright a launch asking for
+ *  more than the default.
+ */
+STRINGZILLA_INLINE sz_u32_t sz_substrings_staged_rows_rocm_(sz_substrings_engine_t const *engine, void const *kernel,
+                                                            sz_size_t reserved_bytes,
+                                                            sz_substrings_staging_rocm_t staging) {
+    sz_size_t const row_bytes = engine->classes_count * sizeof(sz_u32_t);
+    sz_size_t const unstaged_blocks = sz_substrings_resident_blocks_rocm_(kernel, reserved_bytes);
+    sz_size_t const ceiling = sz_device_shared_bytes_per_block_rocm_();
+    sz_size_t fitting, low, high;
+    if (!engine->hot_count) return 0;
+    if (reserved_bytes >= ceiling) return 0;
+    fitting = sz_min_of_two((ceiling - reserved_bytes) / row_bytes, (sz_size_t)engine->hot_count);
+    if (staging == sz_substrings_stage_whole_rocm_k) {
+        if (fitting < engine->hot_count) return 0;
+        return sz_substrings_resident_blocks_rocm_(kernel, reserved_bytes + fitting * row_bytes) < unstaged_blocks
+                   ? 0
+                   : engine->hot_count;
+    }
+    // The longest prefix keeping the block count, found by bisection since residency falls monotonically.
+    low = 0, high = fitting;
+    while (low < high) {
+        sz_size_t const middle = low + sz_size_divide_round_up(high - low, 2);
+        if (sz_substrings_resident_blocks_rocm_(kernel, reserved_bytes + middle * row_bytes) < unstaged_blocks)
+            high = middle - 1;
+        else low = middle;
+    }
+    return (sz_u32_t)low;
+}
+
+/** Hot rows this tier's walk stages, which fixes both its shared memory and its residency. */
+STRINGZILLA_INLINE sz_u32_t sz_substrings_walk_rows_rocm_(sz_substrings_engine_t const *engine) {
+    return sz_substrings_staged_rows_rocm_(engine, sz_substrings_walk_kernel_rocm_(engine, sz_false_k), 0,
+                                           sz_substrings_stage_whole_rocm_k);
+}
+
+/**
+ *  @brief Global tally rows a hashed BM25 launch may spill into, which is zero for a direct one.
+ *
+ *  Occupancy is measured without the shared memory the launch will actually reserve, so the
+ *  count is an upper bound on the blocks any later round can run - the one property an arena
+ *  sized once needs.
+ */
+STRINGZILLA_INLINE sz_size_t sz_substrings_bm25_rows_rocm_(sz_substrings_engine_t const *engine) {
+    if (engine->needles_count <= (sz_u32_t)sz_substrings_tally_slots_simt_k) return 0;
+    return sz_substrings_multiprocessors_rocm_() *
+           sz_substrings_resident_blocks_rocm_((void const *)sz_substrings_bm25_simt_kernel_, 0);
+}
+
+/**
+ *  @brief Byte offsets of the one arena every device round runs out of.
+ *
+ *  Everything past the boundaries is sized by the engine's budgets rather than by what a round
+ *  discovers, so no launch waits on a count to reach the host first. Those two budget-sized
+ *  halves are the whole reason the three readbacks that used to feed host allocations and grid
+ *  dimensions are gone.
+ */
+typedef struct sz_substrings_arena_rocm_t {
+
+    /** Offset of the round's report, which is the only thing a caller reads after its own join. */
+    sz_size_t report;
+
+    /** Offset of the @b [haystacks + 1] exclusive chunk boundaries, per haystack. */
+    sz_size_t chunk_offsets;
+
+    /** Offset of the @b [haystacks + 1] boundaries of the reported matches, per haystack. */
+    sz_size_t haystack_offsets;
+
+    /** Offset of the @b [slots_count] per-chunk counts, which the scan turns
+     *  into output offsets. */
+    sz_size_t chunk_slots;
+
+    /** Offset of the one slot every scan takes its tickets from. */
+    sz_size_t scan_chain;
+
+    /** Offset of the two buffers of @c sz_chain_tiles_max_k words scans publish their tile totals
+     *  through. */
+    sz_size_t scan_states;
+
+    /** Offset of the counter of matches the sizing walk spilled. */
+    sz_size_t spilled;
+
+    /** Offset of the @b [slots_count] chunks' first matches the sizing walk keeps, three words per
+     *  kept match. */
+    sz_size_t kept;
+
+    /** Offset of the @b [matches_budget] matches past what their chunks keep. */
+    sz_size_t spills;
+
+    /** Offset of the @b [matches_budget] emitted matches, before any cover thins them. */
+    sz_size_t emitted;
+
+    /** Offset of the cover's survivors, equal to @c emitted when no cover runs. */
+    sz_size_t reported;
+
+    /** Offset of the @b [matches_budget + 1] scanned keep flags, unallocated without a cover. */
+    sz_size_t keep_offsets;
+
+    /** Offset of the @b [matches_budget] rewrite drifts, unallocated without a cover. */
+    sz_size_t gap_offsets;
+
+    /** Offsets of the @b [matches_budget] successor jumps a cover doubles, and of their second
+     *  buffer, unallocated without a cover. */
+    sz_size_t jumps, doubled;
+
+    /** Offset of the scoring rounds' pairs table, @b [pairs_capacity] keys then as many counts,
+     *  zeroed once and cleared again by each round's scoring. */
+    sz_size_t pairs;
+
+    /** Slots in the pairs table, a few per budgeted match. */
+    sz_size_t pairs_capacity;
+
+    /** Offset of the hashed BM25 tally rows, unallocated for a vocabulary a block's
+     *  own table holds. */
+    sz_size_t overflow_rows;
+
+    /** Entries of @c chunk_slots, which bounds the chunk count by construction rather
+     *  than by hope. */
+    sz_size_t slots_count;
+
+    /** Rows at @c overflow_rows, which caps how many blocks a hashed BM25 launch may run. */
+    sz_size_t overflow_count;
+
+    /** Bytes the whole arena takes. */
+    sz_size_t total;
+} sz_substrings_arena_rocm_t;
+
+/** Lays the device arena out for one round over @p haystacks_count texts. */
+STRINGZILLA_INLINE sz_substrings_arena_rocm_t sz_substrings_arena_rocm_(sz_substrings_engine_t const *engine,
+                                                                        sz_size_t haystacks_count) {
+    sz_size_t const boundaries = haystacks_count + 1;
+    sz_size_t const matches = engine->matches_budget;
+    sz_size_t const match_bytes = matches * sizeof(sz_match_t);
+    sz_bool_t const covering = (sz_bool_t)(engine->overlap_policy != sz_substrings_overlapping_k);
+    sz_substrings_arena_rocm_t arena;
+    // A chunk is at least the corpus over the budget wide, so the corpus contributes at most `chunk_budget`
+    // chunks and each haystack's own remainder at most one more.
+    arena.slots_count = engine->chunk_budget + haystacks_count + 1;
+    arena.overflow_count = sz_substrings_bm25_rows_rocm_(engine);
+    arena.report = 0;
+    arena.chunk_offsets = arena.report + sizeof(sz_substrings_report_t);
+    arena.haystack_offsets = arena.chunk_offsets + boundaries * sizeof(sz_size_t);
+    arena.chunk_slots = arena.haystack_offsets + boundaries * sizeof(sz_size_t);
+    arena.scan_chain = arena.chunk_slots + arena.slots_count * sizeof(sz_size_t);
+    arena.scan_states = arena.scan_chain + sizeof(sz_size_t);
+    arena.spilled = arena.scan_states + 2 * sz_chain_tiles_max_k * sizeof(sz_u64_t);
+    arena.kept = arena.spilled + sizeof(sz_size_t);
+    arena.spills = arena.kept + arena.slots_count * sz_substrings_kept_matches_simt_k * 3 * sizeof(sz_u32_t);
+    arena.emitted = arena.spills + matches * sizeof(sz_substrings_spill_simt_t);
+    arena.reported = arena.emitted + match_bytes;
+    arena.keep_offsets = arena.reported + (covering ? match_bytes : 0);
+    arena.gap_offsets = arena.keep_offsets + (covering ? (matches + 1) * sizeof(sz_size_t) : 0);
+    arena.jumps = arena.gap_offsets + (covering ? matches * sizeof(sz_size_t) : 0);
+    arena.doubled = arena.jumps + (covering ? matches * sizeof(sz_size_t) : 0);
+    arena.pairs = arena.doubled + (covering ? matches * sizeof(sz_size_t) : 0);
+    arena.pairs_capacity = matches * sz_substrings_pairs_per_match_simt_k;
+    arena.overflow_rows = arena.pairs + arena.pairs_capacity * (sizeof(sz_u64_t) + sizeof(sz_u32_t));
+    arena.total = arena.overflow_rows + arena.overflow_count * engine->needles_count * sizeof(sz_u32_t);
+    return arena;
+}
+
+/** What one round's launches read out of the arena, every pointer of it device-resident. */
+typedef struct sz_substrings_round_rocm_t {
+
+    /** The @b [haystacks + 1] exclusive chunk boundaries. */
+    sz_size_t *chunk_offsets;
+
+    /** The @b [haystacks + 1] boundaries of the reported matches, which a verb may redirect
+     *  to its output. */
+    sz_size_t *haystack_offsets;
+
+    /** One slot per chunk: its match count from the sizing pass, then its
+     *  exclusive output offset. */
+    sz_size_t *chunk_slots;
+
+    /** The slot every scan takes its tickets from, zero between scans. */
+    sz_size_t *scan_chain;
+
+    /** Two buffers of one word per tile, each scan publishing through one and zeroing the other,
+     *  which the next scan takes. */
+    sz_u64_t *scan_states;
+
+    /** Scans the round has launched, whose parity picks the next one's buffer. */
+    sz_size_t scans;
+
+    /** The chunks' first matches the sizing walk keeps, the rest it spills, and their count. */
+    sz_u32_t *kept;
+    sz_substrings_spill_simt_t *spills;
+    sz_size_t *spilled;
+
+    /** Every emitted match, before any cover thins them. */
+    sz_match_t *emitted;
+
+    /** The matches a cover kept, which is @c emitted itself when no cover ran. */
+    sz_match_t *reported;
+
+    /** The scanned keep flags, or @c STRINGZILLA_NULL when every match is reported. */
+    sz_size_t *keep_offsets;
+
+    /** One rewrite drift per reported match, or @c STRINGZILLA_NULL when no rewrite can run. */
+    sz_size_t *gap_offsets;
+
+    /** Each emitted match's successor, and the buffer its doubling writes, or @c STRINGZILLA_NULL
+     *  without a cover. */
+    sz_size_t *jumps, *doubled;
+
+    /** Entries of @c chunk_slots, which bound the walks' grids and the scan of their slots. */
+    sz_size_t slots_count;
+} sz_substrings_round_rocm_t;
+
+/** Binds one round's pointers onto the engine's arena, which a compute verb does
+ *  before it launches. */
+STRINGZILLA_INLINE void sz_substrings_round_bind_rocm_(sz_substrings_engine_t const *engine, sz_size_t haystacks_count,
+                                                       sz_substrings_round_rocm_t *round) {
+    sz_substrings_arena_rocm_t const arena = sz_substrings_arena_rocm_(engine, haystacks_count);
+    sz_bool_t const covering = (sz_bool_t)(engine->overlap_policy != sz_substrings_overlapping_k);
+    sz_ptr_t const block = (sz_ptr_t)engine->scratch;
+    round->chunk_offsets = (sz_size_t *)(block + arena.chunk_offsets);
+    round->haystack_offsets = (sz_size_t *)(block + arena.haystack_offsets);
+    round->chunk_slots = (sz_size_t *)(block + arena.chunk_slots);
+    round->scan_chain = (sz_size_t *)(block + arena.scan_chain);
+    round->scan_states = (sz_u64_t *)(block + arena.scan_states);
+    round->scans = 0;
+    round->kept = (sz_u32_t *)(block + arena.kept);
+    round->spills = (sz_substrings_spill_simt_t *)(block + arena.spills);
+    round->spilled = (sz_size_t *)(block + arena.spilled);
+    round->emitted = (sz_match_t *)(block + arena.emitted);
+    round->reported = covering ? (sz_match_t *)(block + arena.reported) : round->emitted;
+    round->keep_offsets = covering ? (sz_size_t *)(block + arena.keep_offsets) : STRINGZILLA_NULL;
+    round->gap_offsets = covering ? (sz_size_t *)(block + arena.gap_offsets) : STRINGZILLA_NULL;
+    round->jumps = covering ? (sz_size_t *)(block + arena.jumps) : STRINGZILLA_NULL;
+    round->doubled = covering ? (sz_size_t *)(block + arena.doubled) : STRINGZILLA_NULL;
+    round->slots_count = arena.slots_count;
+}
+
+/**
+ *  @brief Turns @p values into its own exclusive prefix sum, leaving the grand total
+ *      in @c values[count].
+ *  @param[in] live How many leading values the device wrote, scanned with one more slot for their
+ *      total, or @c STRINGZILLA_NULL to scan all @p count; the grid covers @p count either way.
+ *
+ *  One launch: each tile sums itself, publishes its total, and looks back over the totals before
+ *  it, so no tile waits for its predecessors to finish one at a time.
+ */
+STRINGZILLA_INLINE sz_status_t sz_substrings_scan_rocm_(sz_size_t *values, sz_size_t count, sz_size_t const *live,
+                                                        sz_substrings_round_rocm_t *round, sz_stream_t stream) {
+    sz_size_t const tiles = sz_min_of_two(sz_substrings_tiles_rocm_(count), (sz_size_t)sz_chain_tiles_max_k);
+    sz_u64_t *states = round->scan_states + (round->scans & 1) * sz_chain_tiles_max_k;
+    sz_u64_t *stale = round->scan_states + (~round->scans & 1) * sz_chain_tiles_max_k;
+    sz_size_t counted = count;
+    sz_size_t elements_per_tile;
+    void *arguments[7];
+    if (!count) return sz_success_k;
+    ++round->scans;
+    elements_per_tile = sz_size_divide_round_up(count, tiles);
+    arguments[0] = &values, arguments[1] = &counted, arguments[2] = &live, arguments[3] = &elements_per_tile;
+    arguments[4] = &round->scan_chain, arguments[5] = &states, arguments[6] = &stale;
+    return sz_substrings_launch_rocm_((void const *)sz_substrings_scan_simt_kernel_, (unsigned)tiles, arguments, 0,
+                                      stream);
+}
+
+/** Scans the sizing walk's @p chunk_slots as @ref sz_substrings_scan_rocm_ does, as far as the
+ *  round's @p chunks_count, its last tile then publishing into @p report what the walk found and
+ *  whether it fit @p matches_budget. */
+STRINGZILLA_INLINE sz_status_t sz_substrings_scan_sized_rocm_(sz_size_t *chunk_slots, sz_size_t count,
+                                                              sz_size_t const *chunks_count,
+                                                              sz_substrings_round_rocm_t *round,
+                                                              sz_size_t matches_budget, sz_bool_t emitting,
+                                                              sz_substrings_report_t *report, sz_stream_t stream) {
+    sz_size_t const tiles = sz_min_of_two(sz_substrings_tiles_rocm_(count), (sz_size_t)sz_chain_tiles_max_k);
+    sz_u64_t *states = round->scan_states + (round->scans & 1) * sz_chain_tiles_max_k;
+    sz_u64_t *stale = round->scan_states + (~round->scans & 1) * sz_chain_tiles_max_k;
+    sz_size_t elements_per_tile = sz_size_divide_round_up(count, tiles);
+    void *arguments[] = {&chunk_slots, &count, &chunks_count,   &elements_per_tile, &round->scan_chain,
+                         &states,      &stale, &matches_budget, &emitting,          &report};
+    ++round->scans;
+    return sz_substrings_launch_rocm_((void const *)sz_substrings_scan_sized_simt_kernel_, (unsigned)tiles, arguments,
+                                      0, stream);
+}
+
+/** Takes the walk arena every non-scoring round of this engine runs out of, sized for its haystacks
+ *  budget; the BM25 pairs table and overflow rows are reserved lazily on the first scoring call. */
+STRINGZILLA_INLINE sz_status_t sz_substrings_arena_reserve_rocm_(sz_substrings_engine_t *engine, sz_stream_t stream) {
+    sz_substrings_arena_rocm_t const arena = sz_substrings_arena_rocm_(engine, engine->haystacks_budget);
+    sz_allocator_t *const allocator = &engine->allocator;
+    void *const block = allocator->allocate(arena.pairs, allocator->handle, stream);
+    if (!block) return sz_bad_alloc_k;
+    if (!sz_memory_accessible_rocm_(block)) {
+        allocator->free(block, arena.pairs, allocator->handle, stream);
+        return sz_device_memory_mismatch_k;
+    }
+    engine->scratch = block, engine->scratch_bytes = arena.pairs;
+    engine->report = (sz_substrings_report_t *)((sz_ptr_t)block + arena.report);
+    return sz_success_k;
+}
+
+/** Grows the arena to include the BM25 pairs table and overflow rows on the first scoring round. */
+STRINGZILLA_INLINE sz_status_t sz_substrings_bm25_reserve_rocm_(sz_substrings_engine_t *engine, sz_stream_t stream) {
+    sz_substrings_arena_rocm_t const arena = sz_substrings_arena_rocm_(engine, engine->haystacks_budget);
+    if (engine->scratch_bytes >= arena.total) return sz_success_k;
+    sz_allocator_t *const allocator = &engine->allocator;
+    void *const block = allocator->allocate(arena.total, allocator->handle, stream);
+    if (!block) return sz_bad_alloc_k;
+    if (!sz_memory_accessible_rocm_(block)) {
+        allocator->free(block, arena.total, allocator->handle, stream);
+        return sz_device_memory_mismatch_k;
+    }
+    if (engine->scratch) allocator->free(engine->scratch, engine->scratch_bytes, allocator->handle, stream);
+    engine->scratch = block, engine->scratch_bytes = arena.total;
+    engine->report = (sz_substrings_report_t *)((sz_ptr_t)block + arena.report);
+    // A scoring round leaves the pairs table as clear as it found it, so only here is it zeroed.
+    return sz_fill_rocm_((sz_ptr_t)block + arena.pairs, arena.overflow_rows - arena.pairs, 0, stream);
+}
+
+/** Zeroes everything a round reads before it writes: the report, the counters
+ *  and the boundaries. */
+STRINGZILLA_INLINE sz_status_t sz_substrings_arena_clear_rocm_(sz_substrings_engine_t const *engine,
+                                                               sz_size_t haystacks_count, sz_stream_t stream) {
+    sz_substrings_arena_rocm_t const arena = sz_substrings_arena_rocm_(engine, haystacks_count);
+    sz_ptr_t const block = (sz_ptr_t)engine->scratch;
+    // The head of the arena only, so no round pays a memset proportional to a budget it did not spend.
+    return sz_fill_rocm_(block + arena.report, arena.kept - arena.report, 0, stream);
+}
+
+/**
+ *  @brief Walks every chunk and settles the cover, leaving @p round holding what the verbs read.
+ *
+ *  Every size this needs is either fixed at construction or derived on the device from one the host
+ *  never sees, so the whole pass enqueues without a single join: the corpus total feeds a chunk
+ *  width the device computes, the chunk count is bounded by the engine's own budget, and the
+ *  emitted count reaches the later launches through @c engine->report, not through a copy back.
+ *
+ *  @param[in] wanted Whether the caller reads the matches, since an overlapping count answers from
+ *      the boundaries its sizing walk already scanned and never touches the match arena at all,
+ *      nor does marking, under any policy.
+ *  @param[out] haystack_offsets Where the per-haystack boundaries land, or @c STRINGZILLA_NULL to
+ *      leave them in the arena, as every verb but @ref sz_substrings_find_scoped_rocm_ does.
+ */
+STRINGZILLA_INLINE sz_status_t sz_substrings_walk_rocm_(sz_substrings_engine_t *engine,
+                                                        sz_strings_view_t const *haystacks,
+                                                        sz_substrings_matches_rocm_t wanted,
+                                                        sz_size_t *haystack_offsets, sz_substrings_round_rocm_t *round,
+                                                        sz_stream_t stream) {
+    sz_u32_t staged_rows = sz_substrings_walk_rows_rocm_(engine);
+    sz_size_t const staged_bytes = (sz_size_t)staged_rows * engine->classes_count * sizeof(sz_u32_t);
+    sz_size_t boundaries = haystacks->count + 1;
+    sz_bool_t const marking = (sz_bool_t)(wanted == sz_substrings_matches_first_rocm_k);
+    sz_bool_t const covering = (sz_bool_t)(engine->overlap_policy != sz_substrings_overlapping_k && !marking);
+    // A cover is decided between matches, so counting one costs what finding one costs; only an
+    // overlapping count can answer from the boundaries its sizing walk already scanned.
+    sz_bool_t emitting = (sz_bool_t)(covering || wanted == sz_substrings_matches_needed_rocm_k);
+    void const *const walk = marking ? sz_substrings_mark_kernel_rocm_(engine)
+                                     : sz_substrings_walk_kernel_rocm_(engine, emitting);
+    sz_size_t matches_budget = engine->matches_budget;
+    sz_size_t longest = engine->max_source_match_bytes;
+    sz_substrings_overlap_policy_t overlap_policy = engine->overlap_policy;
+    sz_substrings_report_t *report;
+    sz_strings_view_t launched_haystacks = *haystacks;
+    sz_substrings_engine_t launched_engine;
+    void *arguments[10];
+    sz_status_t status;
+    if (haystacks->count > engine->haystacks_budget) return sz_unexpected_dimensions_k;
+    sz_substrings_round_bind_rocm_(engine, haystacks->count, round);
+    if (haystack_offsets) round->haystack_offsets = haystack_offsets;
+    report = engine->report, launched_engine = *engine;
+    status = sz_substrings_arena_clear_rocm_(engine, haystacks->count, stream);
+
+    // Round one: how many chunks each haystack owns, scanned into the range that haystack's chunks take.
+    if (status == sz_success_k) {
+        arguments[0] = &launched_engine, arguments[1] = &launched_haystacks, arguments[2] = &round->chunk_offsets;
+        status = sz_substrings_launch_rocm_((void const *)sz_substrings_chunk_counts_simt_kernel_,
+                                            sz_substrings_grid_rocm_(haystacks->count), arguments, 0, stream);
+    }
+    if (status == sz_success_k)
+        status = sz_substrings_scan_rocm_(round->chunk_offsets, boundaries, STRINGZILLA_NULL, round, stream);
+
+    // Round two: the sizing walk, launched against the chunk budget rather than a discovered chunk count.
+    if (status == sz_success_k) {
+        arguments[0] = &launched_engine, arguments[1] = &staged_rows, arguments[2] = &launched_haystacks;
+        arguments[3] = &round->chunk_offsets, arguments[4] = &round->chunk_slots, arguments[5] = &round->slots_count;
+        arguments[6] = &round->kept, arguments[7] = &round->spills, arguments[8] = &round->spilled;
+        arguments[9] = &matches_budget;
+        status = sz_substrings_launch_rocm_(walk, sz_substrings_grid_for_rocm_(walk, staged_bytes, round->slots_count),
+                                            arguments, staged_bytes, stream);
+    }
+    if (status == sz_success_k)
+        status = sz_substrings_scan_sized_rocm_(round->chunk_slots, round->slots_count,
+                                                round->chunk_offsets + haystacks->count, round, matches_budget,
+                                                emitting, report, stream);
+
+    // Round three: the gather of the kept matches, the cover over them, and the per-haystack
+    // boundaries both feed. Each retires at its first instruction when the walk outran the budget.
+    if (status == sz_success_k && emitting) {
+        arguments[0] = &launched_engine, arguments[1] = &launched_haystacks, arguments[2] = &round->chunk_offsets;
+        arguments[3] = &report, arguments[4] = &round->chunk_slots, arguments[5] = &round->slots_count;
+        arguments[6] = &round->kept, arguments[7] = &round->spills, arguments[8] = &round->spilled;
+        arguments[9] = &round->emitted;
+        status = sz_substrings_launch_rocm_((void const *)sz_substrings_gather_simt_kernel_,
+                                            sz_substrings_grid_rocm_(round->slots_count), arguments, 0, stream);
+    }
+    if (status == sz_success_k && covering) {
+        sz_size_t *jumps = round->jumps, *doubled = round->doubled, reach;
+        // The link marks only each haystack's first kept match,
+        // and the doubling only what the chain reaches.
+        status = sz_fill_rocm_(round->keep_offsets, (matches_budget + 1) * sizeof(sz_size_t), 0, stream);
+        if (status == sz_success_k) {
+            arguments[0] = &round->emitted, arguments[1] = &report, arguments[2] = &longest;
+            arguments[3] = &overlap_policy, arguments[4] = &jumps, arguments[5] = &round->keep_offsets;
+            status = sz_substrings_launch_rocm_((void const *)sz_substrings_link_simt_kernel_,
+                                                sz_substrings_grid_rocm_(matches_budget), arguments, 0, stream);
+        }
+        // A chain holds at most the budget's matches; each round multiplies how far a mark reaches.
+        for (reach = 1; status == sz_success_k && reach < matches_budget; reach *= sz_substrings_round_hops_simt_k) {
+            sz_size_t *const swapped = jumps;
+            arguments[0] = &report, arguments[1] = &jumps, arguments[2] = &doubled;
+            arguments[3] = &round->keep_offsets;
+            status = sz_substrings_launch_rocm_((void const *)sz_substrings_double_simt_kernel_,
+                                                sz_substrings_grid_rocm_(matches_budget), arguments, 0, stream);
+            jumps = doubled, doubled = swapped;
+        }
+        if (status == sz_success_k)
+            status = sz_substrings_scan_rocm_(round->keep_offsets, matches_budget + 1, &report->matches_emitted, round,
+                                              stream);
+        if (status == sz_success_k) {
+            arguments[0] = &round->emitted, arguments[1] = &report;
+            arguments[2] = &round->keep_offsets, arguments[3] = &round->reported;
+            status = sz_substrings_launch_rocm_((void const *)sz_substrings_compact_simt_kernel_,
+                                                sz_substrings_grid_rocm_(matches_budget), arguments, 0, stream);
+        }
+    }
+    if (status == sz_success_k) {
+        sz_size_t *keep_offsets = covering ? round->keep_offsets : (sz_size_t *)STRINGZILLA_NULL;
+        arguments[0] = &round->chunk_offsets, arguments[1] = &round->chunk_slots, arguments[2] = &keep_offsets;
+        arguments[3] = &report, arguments[4] = &round->haystack_offsets, arguments[5] = &boundaries;
+        status = sz_substrings_launch_rocm_((void const *)sz_substrings_haystack_offsets_simt_kernel_,
+                                            sz_substrings_grid_rocm_(boundaries), arguments, 0, stream);
+    }
+    return status;
+}
+
+/** Whether every argument the device verbs read or write is one a kernel can address. */
+STRINGZILLA_INLINE sz_bool_t sz_substrings_resident_rocm_(sz_substrings_engine_t const *engine,
+                                                          sz_strings_view_t const *haystacks) {
+    // An array the kernel dereferences, rather than the owning handle it never touches, so a caller
+    // holding a borrowed view of a resident engine is not refused for a null owner.
+    return (sz_bool_t)(sz_memory_accessible_rocm_(engine->base) && sz_strings_accessible_rocm_(haystacks));
+}
+
+#pragma endregion Host Plumbing
+
+#pragma region Construction
+
+/** Compiles @p needles on the device the caller already made current, which is every step of
+ *  @ref sz_substrings_engine_init_scoped_rocm_ but the device scope; the host compiles the
+ *  vocabulary in place, so nothing here is scheduled. */
+STRINGZILLA_INLINE sz_status_t sz_substrings_engine_init_rocm_(
+    sz_substrings_engine_t *engine, sz_strings_view_t const *needles, sz_case_sensitivity_t case_sensitivity,
+    sz_substrings_overlap_policy_t overlap_policy, sz_size_t hot_states, sz_size_t matches_budget,
+    sz_size_t haystacks_budget, sz_allocator_t *allocator, sz_stream_t stream) {
+    sz_allocator_t unified;
+    sz_size_t staged_bytes;
+    sz_status_t status;
+    if (!sz_device_multiprocessors_rocm_()) return sz_missing_gpu_k;
+    if (!allocator) {
+        sz_allocator_init_unified_rocm_(&unified);
+        allocator = &unified;
+    }
+    if (!matches_budget) matches_budget = (sz_size_t)sz_substrings_gpu_matches_budget_default_k;
+    if (!haystacks_budget) haystacks_budget = (sz_size_t)sz_substrings_gpu_haystacks_budget_default_k;
+    status = sz_substrings_engine_compile_(needles, case_sensitivity, overlap_policy, hot_states, matches_budget,
+                                           sz_cap_rocm_k, allocator, stream, engine);
+    if (status != sz_success_k) return status;
+    // The host builder writes the block in place, so a device-only allocation cannot serve as the vocabulary.
+    if (!sz_memory_accessible_rocm_(engine->memory)) {
+        sz_substrings_engine_free_(engine, stream);
+        return sz_device_memory_mismatch_k;
+    }
+    staged_bytes = (sz_size_t)sz_substrings_walk_rows_rocm_(engine) * engine->classes_count * sizeof(sz_u32_t);
+    engine->chunk_budget = sz_substrings_resident_threads_rocm_(sz_substrings_walk_kernel_rocm_(engine, sz_false_k),
+                                                                staged_bytes) *
+                           sz_substrings_chunks_per_thread_simt_k;
+    engine->haystacks_budget = haystacks_budget;
+    status = sz_substrings_arena_reserve_rocm_(engine, stream);
+    if (status != sz_success_k) sz_substrings_engine_free_(engine, stream);
+    return status;
+}
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_engine_init_scoped_rocm_(
+    sz_substrings_engine_t *engine, sz_strings_view_t const *needles, sz_case_sensitivity_t case_sensitivity,
+    sz_substrings_overlap_policy_t overlap_policy, sz_size_t hot_states, sz_size_t matches_budget,
+    sz_size_t haystacks_budget, sz_allocator_t *allocator, sz_stream_t stream) {
+    int caller = 0;
+    sz_status_t status = sz_device_enter_rocm_(stream, &caller);
+    if (status != sz_success_k) return status;
+    status = sz_substrings_engine_init_rocm_(engine, needles, case_sensitivity, overlap_policy, hot_states,
+                                             matches_budget, haystacks_budget, allocator, stream);
+    sz_device_leave_rocm_(caller);
+    return status;
+}
+
+#pragma endregion Construction
+
+#pragma region Backends
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_contains_rocm_(sz_substrings_engine_t *engine,
+                                                            sz_strings_view_t const *haystacks, sz_u1x8_t *contained,
+                                                            sz_stream_t stream) {
+    sz_substrings_round_rocm_t round;
+    sz_size_t haystacks_count = haystacks->count;
+    void *arguments[3];
+    sz_status_t status;
+    if (!haystacks->count) return sz_success_k;
+    if (!sz_substrings_resident_rocm_(engine, haystacks)) return sz_device_memory_mismatch_k;
+    if (!sz_memory_accessible_rocm_(contained)) return sz_device_memory_mismatch_k;
+
+    status = sz_substrings_walk_rocm_(engine, haystacks, sz_substrings_matches_first_rocm_k, STRINGZILLA_NULL, &round,
+                                      stream);
+    if (status != sz_success_k) return status;
+
+    arguments[0] = &round.haystack_offsets, arguments[1] = &contained, arguments[2] = &haystacks_count;
+    return sz_substrings_launch_rocm_((void const *)sz_substrings_contains_rocm_kernel_,
+                                      sz_substrings_grid_rocm_(haystacks_count), arguments, 0, stream);
+}
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_counts_rocm_(sz_substrings_engine_t *engine,
+                                                          sz_strings_view_t const *haystacks, sz_size_t *counts,
+                                                          sz_size_t counts_stride, sz_stream_t stream) {
+    sz_substrings_round_rocm_t round;
+    sz_size_t haystacks_count = haystacks->count;
+    void *arguments[4];
+    sz_status_t status;
+    if (!counts_stride) return sz_unexpected_dimensions_k;
+    if (!haystacks->count) return sz_success_k;
+    if (!sz_substrings_resident_rocm_(engine, haystacks)) return sz_device_memory_mismatch_k;
+    if (!sz_memory_accessible_rocm_(counts)) return sz_device_memory_mismatch_k;
+
+    status = sz_substrings_walk_rocm_(engine, haystacks, sz_substrings_matches_unneeded_rocm_k, STRINGZILLA_NULL,
+                                      &round, stream);
+    if (status != sz_success_k) return status;
+
+    arguments[0] = &round.haystack_offsets, arguments[1] = &counts, arguments[2] = &counts_stride;
+    arguments[3] = &haystacks_count;
+    return sz_substrings_launch_rocm_((void const *)sz_substrings_counts_simt_kernel_,
+                                      sz_substrings_grid_rocm_(haystacks_count), arguments, 0, stream);
+}
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_find_rocm_(sz_substrings_engine_t *engine,
+                                                        sz_strings_view_t const *haystacks, sz_match_t *matches,
+                                                        sz_size_t matches_capacity, sz_size_t *matches_offsets,
+                                                        sz_stream_t stream) {
+    sz_substrings_round_rocm_t round;
+    sz_substrings_report_t *report;
+    void *arguments[4];
+    sz_status_t status;
+    if (!haystacks->count) return sz_success_k;
+    if (!sz_substrings_resident_rocm_(engine, haystacks)) return sz_device_memory_mismatch_k;
+    if (!sz_memory_accessible_rocm_(matches_offsets)) return sz_device_memory_mismatch_k;
+    if (matches_capacity && !sz_memory_accessible_rocm_(matches)) return sz_device_memory_mismatch_k;
+    if (haystacks->count > engine->haystacks_budget) return sz_unexpected_dimensions_k;
+    // The offsets kernel retires when the matches did not fit, so the caller's array is zeroed rather than
+    // left holding whatever it held before.
+    status = sz_fill_rocm_(matches_offsets, (haystacks->count + 1) * sizeof(sz_size_t), 0, stream);
+    if (status != sz_success_k) return status;
+
+    // The boundaries land straight in the caller's array, which is the same shape a rewrite already takes.
+    status = sz_substrings_walk_rocm_(engine, haystacks, sz_substrings_matches_needed_rocm_k, matches_offsets, &round,
+                                      stream);
+    if (status != sz_success_k) return status;
+
+    // The survivor count lives on the device, so the clip at the capacity is a kernel rather than a copy.
+    report = engine->report;
+    arguments[0] = &round.reported, arguments[1] = &report, arguments[2] = &matches, arguments[3] = &matches_capacity;
+    status = sz_substrings_launch_rocm_((void const *)sz_substrings_store_matches_simt_kernel_,
+                                        sz_substrings_grid_rocm_(matches_capacity), arguments, 0, stream);
+    if (status != sz_success_k) return status;
+    arguments[0] = &report, arguments[1] = &matches_capacity;
+    return sz_substrings_launch_rocm_((void const *)sz_substrings_stored_simt_kernel_, 1, arguments, 0, stream);
+}
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_replace_rocm_(sz_substrings_engine_t *engine,
+                                                           sz_strings_view_t const *haystacks,
+                                                           sz_strings_view_t const *replacements, sz_ptr_t target,
+                                                           sz_size_t target_capacity, sz_size_t *offsets,
+                                                           sz_stream_t stream) {
+    sz_substrings_round_rocm_t round;
+    sz_substrings_report_t *report;
+    sz_strings_view_t launched_haystacks, launched_replacements;
+    sz_size_t boundaries = haystacks->count + 1;
+    sz_size_t target_ceiling = target_capacity;
+    sz_size_t *rewritten_at;
+    void *arguments[8];
+    sz_status_t status;
+    // A substitution over matches that share bytes is not a function, so there is no cover to apply.
+    if (engine->overlap_policy == sz_substrings_overlapping_k) return sz_status_unknown_k;
+    if (replacements->count != engine->needles_count) return sz_unexpected_dimensions_k;
+    if (!haystacks->count) return sz_success_k;
+    if (!sz_substrings_resident_rocm_(engine, haystacks)) return sz_device_memory_mismatch_k;
+    if (!sz_strings_accessible_rocm_(replacements)) return sz_device_memory_mismatch_k;
+    if (!sz_memory_accessible_rocm_(offsets)) return sz_device_memory_mismatch_k;
+    if (target_capacity && !sz_memory_accessible_rocm_(target)) return sz_device_memory_mismatch_k;
+
+    status = sz_substrings_walk_rocm_(engine, haystacks, sz_substrings_matches_needed_rocm_k, STRINGZILLA_NULL, &round,
+                                      stream);
+    if (status != sz_success_k) return status;
+    // The offsets kernel retires when the matches did not fit, so the caller's array is zeroed rather than
+    // left holding whatever it held before.
+    status = sz_fill_rocm_(offsets, boundaries * sizeof(sz_size_t), 0, stream);
+    if (status != sz_success_k) return status;
+
+    report = engine->report;
+    rewritten_at = offsets + haystacks->count;
+    launched_haystacks = *haystacks, launched_replacements = *replacements;
+
+    // One block per haystack, so the drift scan a rewrite needs stays inside one block's carry.
+    arguments[0] = &launched_haystacks, arguments[1] = &launched_replacements;
+    arguments[2] = &round.haystack_offsets, arguments[3] = &round.reported, arguments[4] = &report;
+    arguments[5] = &round.gap_offsets, arguments[6] = &offsets;
+    status = sz_substrings_launch_rocm_(
+        (void const *)sz_substrings_rewrite_offsets_simt_kernel_,
+        sz_substrings_grid_rocm_(haystacks->count * sz_substrings_threads_per_block_simt_k), arguments, 0, stream);
+    if (status == sz_success_k)
+        status = sz_substrings_scan_rocm_(offsets, boundaries, STRINGZILLA_NULL, &round, stream);
+    if (status == sz_success_k) {
+        arguments[0] = &rewritten_at, arguments[1] = &target_ceiling, arguments[2] = &report;
+        status = sz_substrings_launch_rocm_((void const *)sz_substrings_target_simt_kernel_, 1, arguments, 0, stream);
+    }
+    // The copy's grid comes from the caller's own capacity, which is the last host number a rewrite needs.
+    if (status == sz_success_k) {
+        arguments[0] = &launched_haystacks, arguments[1] = &launched_replacements;
+        arguments[2] = &round.haystack_offsets, arguments[3] = &round.reported, arguments[4] = &round.gap_offsets;
+        arguments[5] = &offsets, arguments[6] = &report, arguments[7] = &target;
+        status = sz_substrings_launch_rocm_((void const *)sz_substrings_rewrite_copy_simt_kernel_,
+                                            sz_substrings_grid_rocm_(target_ceiling), arguments, 0, stream);
+    }
+    return status;
+}
+
+/**
+ *  @brief Counts every needle of every haystack into the arena's pairs table, walking the chunks a
+ *      counting round walks, then adds each pair's term into its haystack's fixed-point sum.
+ *  @param[out] sums Each haystack's sum, in the round's chunk slots, which scoring leaves unused.
+ *  @param[out] overflowed Each haystack's flag, set where the table missed one of its pairs, in the
+ *      round's match boundaries, which scoring leaves unused as well.
+ */
+STRINGZILLA_INLINE sz_status_t sz_substrings_bm25_pairs_rocm_(sz_substrings_engine_t *engine,
+                                                              sz_strings_view_t const *haystacks,
+                                                              sz_f32_t const *document_lengths,
+                                                              sz_substrings_bm25_t const *parameters,
+                                                              sz_f32_t const *needle_weights, unsigned long long **sums,
+                                                              sz_size_t **overflowed, sz_stream_t stream) {
+    sz_substrings_arena_rocm_t const arena = sz_substrings_arena_rocm_(engine, haystacks->count);
+    void const *const walk = sz_substrings_pairs_kernel_rocm_(engine);
+    sz_u32_t staged_rows = sz_substrings_staged_rows_rocm_(engine, walk, 0, sz_substrings_stage_whole_rocm_k);
+    sz_size_t const staged_bytes = (sz_size_t)staged_rows * engine->classes_count * sizeof(sz_u32_t);
+    sz_size_t boundaries = haystacks->count + 1;
+    sz_substrings_engine_t launched_engine = *engine;
+    sz_strings_view_t launched_haystacks = *haystacks;
+    sz_substrings_bm25_t launched_parameters = *parameters;
+    sz_substrings_round_rocm_t round;
+    sz_substrings_pairs_simt_t pairs;
+    void *arguments[6];
+    sz_status_t status;
+    sz_substrings_round_bind_rocm_(engine, haystacks->count, &round);
+    pairs.keys = (sz_u64_t *)((sz_ptr_t)engine->scratch + arena.pairs);
+    pairs.counts = (sz_u32_t *)(pairs.keys + arena.pairs_capacity);
+    pairs.capacity = arena.pairs_capacity, pairs.needles_count = engine->needles_count;
+    pairs.overflowed = round.haystack_offsets;
+    *sums = (unsigned long long *)round.chunk_slots, *overflowed = round.haystack_offsets;
+    // Zeroes the report, the flags and the sums with the rest of the round's head.
+    status = sz_substrings_arena_clear_rocm_(engine, haystacks->count, stream);
+    if (status == sz_success_k) {
+        arguments[0] = &launched_engine, arguments[1] = &launched_haystacks, arguments[2] = &round.chunk_offsets;
+        status = sz_substrings_launch_rocm_((void const *)sz_substrings_chunk_counts_simt_kernel_,
+                                            sz_substrings_grid_rocm_(haystacks->count), arguments, 0, stream);
+    }
+    if (status == sz_success_k)
+        status = sz_substrings_scan_rocm_(round.chunk_offsets, boundaries, STRINGZILLA_NULL, &round, stream);
+    if (status == sz_success_k) {
+        arguments[0] = &launched_engine, arguments[1] = &staged_rows, arguments[2] = &launched_haystacks;
+        arguments[3] = &round.chunk_offsets, arguments[4] = &pairs;
+        status = sz_substrings_launch_rocm_(walk, sz_substrings_grid_for_rocm_(walk, staged_bytes, round.slots_count),
+                                            arguments, staged_bytes, stream);
+    }
+    if (status == sz_success_k) {
+        arguments[0] = &pairs, arguments[1] = &launched_haystacks, arguments[2] = &document_lengths;
+        arguments[3] = &launched_parameters, arguments[4] = &needle_weights, arguments[5] = sums;
+        status = sz_substrings_launch_rocm_((void const *)sz_substrings_bm25_pairs_simt_kernel_,
+                                            sz_substrings_grid_rocm_(pairs.capacity), arguments, 0, stream);
+    }
+    return status;
+}
+
+/** Scores every haystack through a round of the pairs table, and the ones it missed with a block of
+ *  their own. */
+STRINGZILLA_INLINE sz_status_t sz_substrings_bm25_scores_rocm_(sz_substrings_engine_t *engine,
+                                                               sz_strings_view_t const *haystacks,
+                                                               sz_f32_t const *document_lengths,
+                                                               sz_substrings_bm25_t const *parameters,
+                                                               sz_f32_t const *needle_weights, sz_f32_t *scores,
+                                                               sz_size_t scores_stride, sz_stream_t stream) {
+    void const *const kernel = (void const *)sz_substrings_bm25_simt_kernel_;
+    sz_substrings_arena_rocm_t const arena = sz_substrings_arena_rocm_(engine, haystacks->count);
+    sz_size_t const needles_count = engine->needles_count;
+    sz_size_t const table_slots = sz_substrings_tally_slots_for_simt_(needles_count);
+    sz_substrings_tally_layout_simt_t const layout = needles_count <= sz_substrings_tally_slots_simt_k
+                                                         ? sz_substrings_tally_direct_simt_k
+                                                         : sz_substrings_tally_hashed_simt_k;
+    sz_size_t const table_bytes = (layout == sz_substrings_tally_hashed_simt_k ? 2 : 1) * table_slots *
+                                  sizeof(sz_u32_t);
+    sz_size_t const accepts_bytes = sz_substrings_accepts_words_rocm_(engine) * sizeof(sz_u32_t);
+    sz_substrings_engine_t engine_copy;
+    sz_strings_view_t haystacks_copy = *haystacks;
+    sz_substrings_bm25_t parameters_copy;
+    sz_u32_t *overflow_rows = STRINGZILLA_NULL;
+    unsigned long long *sums = STRINGZILLA_NULL;
+    sz_size_t *overflowed = STRINGZILLA_NULL;
+    sz_size_t reserved_bytes = table_bytes, shared_bytes, blocks, resident;
+    sz_u32_t staged_accepts_words = 0, staged_count;
+    dim3 grid, block;
+    void *arguments[12];
+    sz_status_t status = sz_substrings_bm25_check(parameters, needle_weights);
+    if (status != sz_success_k) return status;
+    if (!scores_stride) return sz_unexpected_dimensions_k;
+    if (!haystacks->count) return sz_success_k;
+    if (!sz_substrings_resident_rocm_(engine, haystacks)) return sz_device_memory_mismatch_k;
+    if (!sz_memory_accessible_rocm_(scores)) return sz_device_memory_mismatch_k;
+    if (needles_count && !sz_memory_accessible_rocm_(needle_weights)) return sz_device_memory_mismatch_k;
+    if (document_lengths && !sz_memory_accessible_rocm_(document_lengths)) return sz_device_memory_mismatch_k;
+    if (haystacks->count > engine->haystacks_budget) return sz_unexpected_dimensions_k;
+    status = sz_substrings_bm25_reserve_rocm_(engine, stream);
+    if (status != sz_success_k) return status;
+    engine_copy = *engine;
+
+    // The acceptance bitmap is read on every step, so it is staged whenever it fits without costing a block.
+    if (table_bytes + accepts_bytes <= sz_device_shared_bytes_per_block_rocm_() &&
+        sz_substrings_resident_blocks_rocm_(kernel, table_bytes + accepts_bytes) >=
+            sz_substrings_resident_blocks_rocm_(kernel, table_bytes))
+        staged_accepts_words = (sz_u32_t)(accepts_bytes / sizeof(sz_u32_t)), reserved_bytes += accepts_bytes;
+    staged_count = sz_substrings_staged_rows_rocm_(engine, kernel, reserved_bytes, sz_substrings_stage_prefix_rocm_k);
+    shared_bytes = reserved_bytes + (sz_size_t)staged_count * engine->classes_count * sizeof(sz_u32_t);
+    resident = sz_substrings_multiprocessors_rocm_() * sz_substrings_resident_blocks_rocm_(kernel, shared_bytes);
+    blocks = sz_min_of_two(haystacks->count, resident);
+
+    // A hashed tally spills into one arena row per block, so the block count is capped by the rows the
+    // arena was sized for rather than by what the device happens to have free at this moment.
+    if (layout == sz_substrings_tally_hashed_simt_k) {
+        sz_size_t const overflow_bytes = arena.overflow_count * needles_count * sizeof(sz_u32_t);
+        blocks = sz_max_of_two(sz_min_of_two(blocks, arena.overflow_count), (sz_size_t)1);
+        overflow_rows = (sz_u32_t *)((sz_ptr_t)engine->scratch + arena.overflow_rows);
+        status = sz_fill_rocm_(overflow_rows, overflow_bytes, 0, stream);
+        if (status != sz_success_k) return status;
+    }
+    status = sz_substrings_bm25_pairs_rocm_(engine, haystacks, document_lengths, parameters, needle_weights, &sums,
+                                            &overflowed, stream);
+    if (status != sz_success_k) return status;
+
+    parameters_copy = *parameters;
+    arguments[0] = &engine_copy, arguments[1] = &haystacks_copy, arguments[2] = &document_lengths;
+    arguments[3] = &parameters_copy, arguments[4] = &needle_weights, arguments[5] = &overflow_rows;
+    arguments[6] = &scores, arguments[7] = &scores_stride, arguments[8] = &staged_accepts_words;
+    arguments[9] = &staged_count, arguments[10] = &sums, arguments[11] = &overflowed;
+    grid.x = (unsigned)blocks, grid.y = 1, grid.z = 1;
+    block.x = sz_substrings_threads_per_block_simt_k, block.y = 1, block.z = 1;
+    return sz_launch_rocm_(kernel, grid, block, arguments, shared_bytes, stream);
+}
+
+/*  Each launcher makes the engine's device current around its helper, and restores the caller's. */
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_contains_scoped_rocm_(sz_substrings_engine_t *engine,
+                                                                   sz_strings_view_t const *haystacks,
+                                                                   sz_u1x8_t *contained, sz_stream_t stream) {
+    int caller = 0;
+    sz_status_t status = sz_device_enter_rocm_(stream, &caller);
+    if (status != sz_success_k) return status;
+    status = sz_substrings_contains_rocm_(engine, haystacks, contained, stream);
+    sz_device_leave_rocm_(caller);
+    return status;
+}
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_counts_scoped_rocm_(sz_substrings_engine_t *engine,
+                                                                 sz_strings_view_t const *haystacks, sz_size_t *counts,
+                                                                 sz_size_t counts_stride, sz_stream_t stream) {
+    int caller = 0;
+    sz_status_t status = sz_device_enter_rocm_(stream, &caller);
+    if (status != sz_success_k) return status;
+    status = sz_substrings_counts_rocm_(engine, haystacks, counts, counts_stride, stream);
+    sz_device_leave_rocm_(caller);
+    return status;
+}
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_find_scoped_rocm_(sz_substrings_engine_t *engine,
+                                                               sz_strings_view_t const *haystacks, sz_match_t *matches,
+                                                               sz_size_t matches_capacity, sz_size_t *matches_offsets,
+                                                               sz_stream_t stream) {
+    int caller = 0;
+    sz_status_t status = sz_device_enter_rocm_(stream, &caller);
+    if (status != sz_success_k) return status;
+    status = sz_substrings_find_rocm_(engine, haystacks, matches, matches_capacity, matches_offsets, stream);
+    sz_device_leave_rocm_(caller);
+    return status;
+}
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_replace_scoped_rocm_(sz_substrings_engine_t *engine,
+                                                                  sz_strings_view_t const *haystacks,
+                                                                  sz_strings_view_t const *replacements,
+                                                                  sz_ptr_t target, sz_size_t target_capacity,
+                                                                  sz_size_t *offsets, sz_stream_t stream) {
+    int caller = 0;
+    sz_status_t status = sz_device_enter_rocm_(stream, &caller);
+    if (status != sz_success_k) return status;
+    status = sz_substrings_replace_rocm_(engine, haystacks, replacements, target, target_capacity, offsets, stream);
+    sz_device_leave_rocm_(caller);
+    return status;
+}
+
+STRINGZILLA_INLINE sz_status_t sz_substrings_bm25_scores_scoped_rocm_(sz_substrings_engine_t *engine,
+                                                                      sz_strings_view_t const *haystacks,
+                                                                      sz_f32_t const *document_lengths,
+                                                                      sz_substrings_bm25_t const *parameters,
+                                                                      sz_f32_t const *needle_weights, sz_f32_t *scores,
+                                                                      sz_size_t scores_stride, sz_stream_t stream) {
+    int caller = 0;
+    sz_status_t status = sz_device_enter_rocm_(stream, &caller);
+    if (status != sz_success_k) return status;
+    status = sz_substrings_bm25_scores_rocm_(engine, haystacks, document_lengths, parameters, needle_weights, scores,
+                                             scores_stride, stream);
+    sz_device_leave_rocm_(caller);
+    return status;
+}
+
+#pragma endregion Backends
+
+#if STRINGZILLA_TARGET_ROCM
+
+STRINGZILLA_API sz_status_t sz_substrings_engine_init_rocm(
+    sz_substrings_engine_t *engine, sz_strings_view_t const *needles, sz_case_sensitivity_t case_sensitivity,
+    sz_substrings_overlap_policy_t overlap_policy, sz_size_t hot_states, sz_size_t matches_budget,
+    sz_size_t haystacks_budget, sz_allocator_t *allocator, sz_stream_t stream) {
+    return sz_substrings_engine_init_scoped_rocm_(engine, needles, case_sensitivity, overlap_policy, hot_states,
+                                                  matches_budget, haystacks_budget, allocator, stream);
+}
+
+STRINGZILLA_API sz_status_t sz_substrings_contains_rocm(sz_substrings_engine_t *engine,
+                                                        sz_strings_view_t const *haystacks, sz_u1x8_t *contained,
+                                                        sz_stream_t stream) {
+    return sz_substrings_contains_scoped_rocm_(engine, haystacks, contained, stream);
+}
+
+STRINGZILLA_API sz_status_t sz_substrings_counts_rocm(sz_substrings_engine_t *engine,
+                                                      sz_strings_view_t const *haystacks, sz_size_t *counts,
+                                                      sz_size_t counts_stride, sz_stream_t stream) {
+    return sz_substrings_counts_scoped_rocm_(engine, haystacks, counts, counts_stride, stream);
+}
+
+STRINGZILLA_API sz_status_t sz_substrings_find_rocm(sz_substrings_engine_t *engine, sz_strings_view_t const *haystacks,
+                                                    sz_match_t *matches, sz_size_t matches_capacity,
+                                                    sz_size_t *matches_offsets, sz_stream_t stream) {
+    return sz_substrings_find_scoped_rocm_(engine, haystacks, matches, matches_capacity, matches_offsets, stream);
+}
+
+STRINGZILLA_API sz_status_t sz_substrings_replace_rocm(sz_substrings_engine_t *engine,
+                                                       sz_strings_view_t const *haystacks,
+                                                       sz_strings_view_t const *replacements, sz_ptr_t target,
+                                                       sz_size_t target_capacity, sz_size_t *offsets,
+                                                       sz_stream_t stream) {
+    return sz_substrings_replace_scoped_rocm_(engine, haystacks, replacements, target, target_capacity, offsets,
+                                              stream);
+}
+
+STRINGZILLA_API sz_status_t sz_substrings_bm25_scores_rocm(sz_substrings_engine_t *engine,
+                                                           sz_strings_view_t const *haystacks,
+                                                           sz_f32_t const *document_lengths,
+                                                           sz_substrings_bm25_t const *parameters,
+                                                           sz_f32_t const *needle_weights, sz_f32_t *scores,
+                                                           sz_size_t scores_stride, sz_stream_t stream) {
+    return sz_substrings_bm25_scores_scoped_rocm_(engine, haystacks, document_lengths, parameters, needle_weights,
+                                                  scores, scores_stride, stream);
+}
+
+#endif // STRINGZILLA_TARGET_ROCM
+
+#ifdef __cplusplus
+}
+#endif
+#endif // STRINGZILLA_ARCH_ROCM_
+#endif // STRINGZILLA_SUBSTRINGS_ROCM_CUH_

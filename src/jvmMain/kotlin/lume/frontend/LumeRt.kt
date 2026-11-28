@@ -1,0 +1,330 @@
+package lume.frontend
+
+import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.SymbolLookup
+import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.MethodHandles
+import java.lang.invoke.MethodType
+import java.nio.charset.StandardCharsets
+
+/** 原生运行时绑定异常。 */
+class LumeRtException(message: String) : Exception(message)
+
+/** GPU 后端，优先级严格为 CUDA > oneAPI > Vulkan。 */
+enum class GpuBackend(val label: String, val code: Int) {
+    NONE("none", 0),
+    CUDA("cuda", 1),
+    ONEAPI("oneapi", 2),
+    VULKAN("vulkan", 3);
+
+    companion object {
+        fun of(code: Int): GpuBackend = entries.firstOrNull { it.code == code } ?: NONE
+    }
+}
+
+/** 日志事件（已从后台线程完成格式化回调）。 */
+data class LogEvent(val level: Int, val target: String, val message: String)
+
+/** 一层薄封装的 FFI 值，bits 对 f64 是 doubleToRawLongBits，对 ptr 是地址。 */
+data class RtValue(val kind: Int, val bits: Long) {
+    companion object {
+        fun i64(v: Long) = RtValue(1, v)
+        fun f64(v: Double) = RtValue(2, java.lang.Double.doubleToRawLongBits(v))
+        fun ptr(v: MemorySegment) = RtValue(3, v.address())
+    }
+}
+
+/** Kotlin 侧日志接收器，默认打印到 stderr，可由宿主替换。 */
+object LumeLogSink {
+    @Volatile
+    var handler: ((LogEvent) -> Unit)? = null
+
+    @JvmStatic
+    fun onLog(level: Int, target: MemorySegment, targetLen: Long,
+              message: MemorySegment, messageLen: Long, userData: MemorySegment) {
+        val t = String(target.reinterpret(targetLen).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8)
+        val m = String(message.reinterpret(messageLen).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8)
+        val event = LogEvent(level, t, m)
+        handler?.invoke(event) ?: System.err.println("[${levelName(level)}] $t: $m")
+    }
+
+    private fun levelName(level: Int) = when (level) {
+        0 -> "TRACE"
+        1 -> "DEBUG"
+        2 -> "INFO"
+        3 -> "WARN"
+        4 -> "ERROR"
+        else -> "?"
+    }
+}
+
+/**
+ * Zig 原生运行时的 Panama FFI 绑定。
+ *
+ * 对应 core/native/lume_rt.zig / ffi/headers/lume_abi.h。
+ * 所有调用都在 confined arena 内完成，关闭时自动释放。
+ */
+class LumeRt(val libraryPath: String) : AutoCloseable {
+
+    companion object {
+        private val PTR = ValueLayout.ADDRESS
+        private val LONG = ValueLayout.JAVA_LONG
+        private val INT = ValueLayout.JAVA_INT
+        private val DOUBLE = ValueLayout.JAVA_DOUBLE
+        private val VOID_PTR = ValueLayout.ADDRESS
+    }
+
+    private val arena: Arena = Arena.ofConfined()
+    private val linker: Linker = Linker.nativeLinker()
+    private val lookup: SymbolLookup = SymbolLookup.libraryLookup(libraryPath, arena)
+    private val logStub: MemorySegment
+
+    private val rtInit: MethodHandle
+    private val rtShutdown: MethodHandle
+    private val rtError: MethodHandle
+    private val ffiOpen: MethodHandle
+    private val ffiSym: MethodHandle
+    private val ffiBind: MethodHandle
+    private val ffiCall: MethodHandle
+    private val ffiClose: MethodHandle
+    private val logSet: MethodHandle
+    private val logEmit: MethodHandle
+    private val gpuCount: MethodHandle
+    private val gpuKind: MethodHandle
+    private val gpuName: MethodHandle
+    private val gpuActive: MethodHandle
+    private val gpuRegister: MethodHandle
+    private val gpuLaunch: MethodHandle
+    private val strFind: MethodHandle
+    private val strRfind: MethodHandle
+    private val strCount: MethodHandle
+    private val strEqual: MethodHandle
+    private val strCompare: MethodHandle
+    private val strHash: MethodHandle
+    private val strBytesum: MethodHandle
+    private val strUtf8Count: MethodHandle
+    private val strCaps: MethodHandle
+    private val strVersion: MethodHandle
+    private val mathFn = HashMap<String, MethodHandle>()
+
+    init {
+        rtInit = down("lume_rt_init", INT)
+        rtShutdown = down("lume_rt_shutdown", null)
+        rtError = down("lume_rt_error", PTR)
+        ffiOpen = down("lume_ffi_open", PTR, PTR)
+        ffiSym = down("lume_ffi_sym", PTR, PTR, PTR)
+        ffiBind = down("lume_ffi_bind", PTR, PTR, PTR, INT, LONG, PTR)
+        ffiCall = down("lume_ffi_call", INT, PTR, PTR, PTR)
+        ffiClose = down("lume_ffi_close", null, PTR)
+        logSet = down("lume_log_set_callback", null, PTR, PTR)
+        logEmit = down("lume_log", null, INT, PTR, LONG, PTR, LONG)
+        gpuCount = down("lume_gpu_backend_count", INT)
+        gpuKind = down("lume_gpu_backend_kind", INT, INT)
+        gpuName = down("lume_gpu_backend_name", PTR, INT)
+        gpuActive = down("lume_gpu_active_backend", INT)
+        gpuRegister = down("lume_gpu_register_kernel", INT, PTR, PTR)
+        gpuLaunch = down("lume_gpu_launch_i64", LONG, PTR, LONG, LONG, LONG, LONG, LONG)
+        strFind = down("lume_str_find", LONG, PTR, LONG, PTR, LONG)
+        strRfind = down("lume_str_rfind", LONG, PTR, LONG, PTR, LONG)
+        strCount = down("lume_str_count", LONG, PTR, LONG, PTR, LONG)
+        strEqual = down("lume_str_equal", INT, PTR, LONG, PTR, LONG)
+        strCompare = down("lume_str_compare", INT, PTR, LONG, PTR, LONG)
+        strHash = down("lume_str_hash", LONG, PTR, LONG, LONG)
+        strBytesum = down("lume_str_bytesum", LONG, PTR, LONG)
+        strUtf8Count = down("lume_str_utf8_count", LONG, PTR, LONG)
+        strCaps = down("lume_str_caps", LONG)
+        strVersion = down("lume_str_version", PTR)
+
+        for (name in listOf("sin", "cos", "tan", "exp", "log", "sqrt", "pow", "sin_fast", "cos_fast", "exp_fast", "log_fast")) {
+            mathFn[name] = when {
+                name == "pow" -> down("lume_math_pow_exact", DOUBLE, DOUBLE, DOUBLE)
+                name.endsWith("_fast") -> down("lume_math_${name.removeSuffix("_fast")}_fast", DOUBLE, DOUBLE)
+                else -> down("lume_math_${name}_exact", DOUBLE, DOUBLE)
+            }
+        }
+
+        val cbHandle = MethodHandles.lookup().findStatic(
+            LumeLogSink::class.java, "onLog",
+            MethodType.methodType(
+                Void.TYPE, Int::class.javaPrimitiveType, MemorySegment::class.java, Long::class.javaPrimitiveType,
+                MemorySegment::class.java, Long::class.javaPrimitiveType, MemorySegment::class.java
+            )
+        )
+        logStub = linker.upcallStub(
+            cbHandle,
+            FunctionDescriptor.ofVoid(INT, PTR, LONG, PTR, LONG, PTR),
+            arena
+        )
+    }
+
+    private fun down(name: String, ret: java.lang.foreign.MemoryLayout?, vararg args: java.lang.foreign.MemoryLayout): MethodHandle {
+        val addr = lookup.find(name).orElseThrow { LumeRtException("运行时缺少符号 $name") }
+        val descriptor = if (ret == null) FunctionDescriptor.ofVoid(*args) else FunctionDescriptor.of(ret, *args)
+        return linker.downcallHandle(addr, descriptor)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun invoke(h: MethodHandle, vararg args: Any?): Any? = h.invokeWithArguments(*args)
+
+    private fun cstr(text: String): MemorySegment {
+        val bytes = text.toByteArray(StandardCharsets.UTF_8)
+        val seg = arena.allocate(bytes.size.toLong() + 1)
+        seg.copyFrom(MemorySegment.ofArray(bytes))
+        seg.set(ValueLayout.JAVA_BYTE, bytes.size.toLong(), 0)
+        return seg
+    }
+
+    /** StringZilla 接口长度显式，不依赖 NUL 结尾。 */
+    private fun bytes(text: String): Pair<MemorySegment, Long> {
+        val arr = text.toByteArray(StandardCharsets.UTF_8)
+        val seg = arena.allocate(arr.size.toLong().coerceAtLeast(1L))
+        seg.copyFrom(MemorySegment.ofArray(arr))
+        return seg to arr.size.toLong()
+    }
+
+    // ------------------------------------------------------------ 生命周期
+
+    fun start() {
+        val rc = invoke(rtInit) as Int
+        if (rc != 0) throw LumeRtException("lume_rt_init 返回 $rc")
+        invoke(logSet, logStub, MemorySegment.NULL)
+    }
+
+    fun lastError(): String =
+        (invoke(rtError) as MemorySegment).reinterpret(4096).getString(0L)
+
+    // ------------------------------------------------------------ FFI
+
+    fun openLibrary(path: String): MemorySegment {
+        val seg = invoke(ffiOpen, cstr(path)) as MemorySegment
+        return if (seg != MemorySegment.NULL) seg else throw LumeRtException("dlopen 失败: ${lastError()}")
+    }
+
+    fun resolve(lib: MemorySegment, symbol: String): MemorySegment {
+        val seg = invoke(ffiSym, lib, cstr(symbol)) as MemorySegment
+        return if (seg != MemorySegment.NULL) seg else throw LumeRtException("dlsym($symbol) 失败: ${lastError()}")
+    }
+
+    fun bind(lib: MemorySegment, symbol: String, ret: Int, argKinds: List<Int>): MemorySegment {
+        val kinds = arena.allocate(LONG, (argKinds.size * 8L).coerceAtLeast(8L))
+        argKinds.forEachIndexed { i, k -> kinds.set(LONG, i * 8L, k.toLong()) }
+        val seg = invoke(ffiBind, lib, cstr(symbol), ret, argKinds.size.toLong(), kinds) as MemorySegment
+        return if (seg != MemorySegment.NULL) seg else throw LumeRtException("ffi_bind($symbol) 失败: ${lastError()}")
+    }
+
+    fun call(handle: MemorySegment, args: List<RtValue>): RtValue {
+        // 每个 lume_value 用两个 i64 槽表示（kind + bits），避免 4+8 结构的对齐 padding。
+        val argv = arena.allocate(LONG, (args.size * 16L).coerceAtLeast(16L))
+        args.forEachIndexed { i, v ->
+            argv.set(LONG, i * 16L, v.kind.toLong())
+            argv.set(LONG, i * 16L + 8L, v.bits)
+        }
+        val ret = arena.allocate(LONG, 16L)
+        val rc = invoke(ffiCall, handle, argv, ret) as Int
+        if (rc != 0) throw LumeRtException("ffi_call 失败: ${lastError()}")
+        return RtValue(ret.get(LONG, 0L).toInt(), ret.get(LONG, 8L))
+    }
+
+    fun closeLibrary(lib: MemorySegment) { invoke(ffiClose, lib) }
+
+    // ------------------------------------------------------------ 字符串（StringZilla）
+
+    /** 首次出现位置，-1 表示未找到；按字节偏移，UTF-8 多字节字符按字节计。 */
+    fun find(hay: String, needle: String): Long {
+        val (h, hLen) = bytes(hay)
+        val (n, nLen) = bytes(needle)
+        return invoke(strFind, h, hLen, n, nLen) as Long
+    }
+
+    /** 最后一次出现位置，-1 表示未找到。 */
+    fun rfind(hay: String, needle: String): Long {
+        val (h, hLen) = bytes(hay)
+        val (n, nLen) = bytes(needle)
+        return invoke(strRfind, h, hLen, n, nLen) as Long
+    }
+
+    /** 出现次数，允许重叠。 */
+    fun count(hay: String, needle: String): Long {
+        val (h, hLen) = bytes(hay)
+        val (n, nLen) = bytes(needle)
+        return invoke(strCount, h, hLen, n, nLen) as Long
+    }
+
+    fun equal(a: String, b: String): Boolean {
+        val (x, xLen) = bytes(a)
+        val (y, yLen) = bytes(b)
+        return (invoke(strEqual, x, xLen, y, yLen) as Int) != 0
+    }
+
+    /** 字典序：-1 / 0 / 1。 */
+    fun compare(a: String, b: String): Int {
+        val (x, xLen) = bytes(a)
+        val (y, yLen) = bytes(b)
+        return invoke(strCompare, x, xLen, y, yLen) as Int
+    }
+
+    fun hash(text: String, seed: Long = 0L): Long {
+        val (p, len) = bytes(text)
+        return invoke(strHash, p, len, seed) as Long
+    }
+
+    fun bytesum(text: String): Long {
+        val (p, len) = bytes(text)
+        return invoke(strBytesum, p, len) as Long
+    }
+
+    /** UTF-8 码点数，不是字节数。 */
+    fun utf8Count(text: String): Long {
+        val (p, len) = bytes(text)
+        return invoke(strUtf8Count, p, len) as Long
+    }
+
+    fun stringCaps(): Long = invoke(strCaps) as Long
+
+    /** 原生返回的裸指针没有长度信息，先重解释成一段可读内存再按 C 字符串读取。 */
+    fun stringVersion(): String = (invoke(strVersion) as MemorySegment).reinterpret(64).getString(0L)
+
+    // ------------------------------------------------------------ 数学
+
+    fun math(name: String, x: Double): Double =
+        invoke(mathFn[name] ?: throw LumeRtException("未知数学函数 $name"), x) as Double
+
+    fun pow(x: Double, y: Double): Double =
+        invoke(mathFn["pow"]!!, x, y) as Double
+
+    // ------------------------------------------------------------ 日志
+
+    fun log(level: Int, target: String, message: String) {
+        val t = cstr(target)
+        val m = cstr(message)
+        invoke(logEmit, level, t, target.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+            m, message.toByteArray(StandardCharsets.UTF_8).size.toLong())
+    }
+
+    // ------------------------------------------------------------ GPU
+
+    fun gpuBackends(): List<GpuBackend> {
+        val n = invoke(gpuCount) as Int
+        return (0 until n).map { GpuBackend.of(invoke(gpuKind, it) as Int) }
+    }
+
+    fun gpuBackendName(index: Int): String =
+        (invoke(gpuName, index) as MemorySegment).getString(0L)
+
+    fun gpuActive(): GpuBackend = GpuBackend.of(invoke(gpuActive) as Int)
+
+    fun registerKernel(name: String, fn: MemorySegment): Boolean =
+        (invoke(gpuRegister, cstr(name), fn) as Int) == 0
+
+    fun launch(name: String, grid: Long, a0: Long, a1: Long, a2: Long, a3: Long): Long =
+        invoke(gpuLaunch, cstr(name), grid, a0, a1, a2, a3) as Long
+
+    override fun close() {
+        invoke(rtShutdown)
+        arena.close()
+    }
+}

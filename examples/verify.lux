@@ -1,0 +1,21 @@
+# Lume MLIR 端到端验证样例
+# 期望 answer() == 172 (30 + 42 + 100)
+
+add = (a: i64, b: i64) -> a + b
+
+sum_squares = (n: i64) -> (total: i64):
+    total = 0
+    for i in 0..n:
+        total = total + i * i
+    total
+
+choose = (n: i64) -> (v: i64):
+    v = match n:
+        0 => 100
+        1 => 200
+        _ => 300
+    v
+
+answer = () -> (v: i64):
+    v = sum_squares(5) + add(20, 22) + choose(0)
+    v

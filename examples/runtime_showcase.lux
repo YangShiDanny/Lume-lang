@@ -1,0 +1,10 @@
+# Zig 运行时验收样例
+# 覆盖：统一 GPU 语法（后端无关）、@gpu.kernel、!gpu 效果传播、标量运算
+
+@gpu.kernel
+scale = (x: i64, k: i64) -> (r: i64) !gpu:
+    x * k
+
+answer = () -> (r: i64) !gpu:
+    r = gpu scale(7, 6)
+    r

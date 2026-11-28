@@ -1,0 +1,818 @@
+/**
+ *  @file include/stringzilla/utf8_uncased/v128.h
+ *  @author Ash Vardanian
+ *  @date June 7, 2026
+ *  @brief WebAssembly SIMD128 uncased UTF-8 search, comparison & invariance backend.
+ *
+ *  @sa c/stringzilla/utf8_uncased.h
+ */
+#ifndef STRINGZILLA_UTF8_UNCASED_V128_H_
+#define STRINGZILLA_UTF8_UNCASED_V128_H_
+
+#include "stringzilla/types.h"
+#include "stringzilla/find/v128.h"              // `sz_find_v128_`
+#include "stringzilla/utf8_uncased_fold/v128.h" // `sz_ascii_fold_v128_`, `sz_utf8_in_range_v128_`
+#include "stringzilla/utf8_uncased/serial.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*  The uncased substring search mirrors the NEON/RVV port: a scripted driver walks the haystack in
+ *  32-byte chunks; each per-script kernel supplies a @c fold callback, which case-folds a
+ *  length-preserving chunk in place with one folded byte per source byte, and an @c alarm callback,
+ *  which flags length-changing folds like ß → ss, ligatures, and Kelvin. Clean chunks are folded
+ *  and probe-filtered: four needle bytes are broadcast and compared at their offsets, AND-ed, and
+ *  walked low-to-high; each survivor re-checks its folded window and defers to the value-exact
+ *  serial @ref sz_utf8_uncased_verify_match_. Alarmed chunks and the sub-window tail go to the
+ *  serial danger-zone scanner. The fold math is the length-preserving subset of
+ *  `utf8_uncased_fold/v128.h`; the cross-chunk predecessor and successor are read straight from the
+ *  padded chunk buffer, so every byte folds with the same neighbours the whole-chunk vector would
+ *  have seen. Matches the Ice Lake, NEON, and RVV SIMD backends exactly; those may differ from the
+ *  serial folded-rune scanner on a few expanding-needle ties, a cross-backend property that is not
+ *  specific to WebAssembly. */
+#if STRINGZILLA_ARCH_WASM_
+#if STRINGZILLA_ARCH_WASM_V128_
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("simd128"))), apply_to = function)
+#endif
+
+#pragma region Helpers
+
+/** Slide-up carrying a real predecessor across windows: <tt>result[0] = carry</tt> and
+ *  <tt>result[i] = vector[i - 1]</tt>. */
+STRINGZILLA_INLINE v128_t sz_utf8_uncased_slide1up_v128_(v128_t vector_u8x16, sz_u8_t carry) {
+    return wasm_i8x16_shuffle(vector_u8x16, wasm_i8x16_splat((sz_i8_t)carry), 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+                              12, 13, 14);
+}
+
+/** 0/1 byte (not 0xFF): 1 where <tt>bytes == value</tt>. */
+STRINGZILLA_INLINE v128_t sz_utf8_uncased_eq01_v128_(v128_t bytes_u8x16, sz_u8_t value) {
+    return wasm_v128_and(wasm_i8x16_eq(bytes_u8x16, wasm_i8x16_splat((sz_i8_t)value)), wasm_i8x16_splat(1));
+}
+
+/** 0/1 byte: 1 where @p bytes_u8x16 lies in <tt>[start, start + length)</tt>. */
+STRINGZILLA_INLINE v128_t sz_utf8_uncased_inrange01_v128_(v128_t bytes_u8x16, sz_u8_t start, sz_u8_t length) {
+    return wasm_v128_and(sz_utf8_in_range_v128_(bytes_u8x16, start, length), wasm_i8x16_splat(1));
+}
+
+/** Zero a scratch buffer then copy @p length bytes, so strip kernels can read one byte past. */
+STRINGZILLA_INLINE sz_u8_t const *sz_utf8_uncased_load_padded_v128_(sz_cptr_t source, sz_size_t length, sz_u8_t *buffer,
+                                                                    sz_size_t buffer_capacity) {
+    for (sz_size_t byte_index = 0; byte_index < buffer_capacity; ++byte_index) buffer[byte_index] = 0;
+    for (sz_size_t byte_index = 0; byte_index < length; ++byte_index) buffer[byte_index] = (sz_u8_t)source[byte_index];
+    return buffer;
+}
+
+/** C4/C5/C6 +1 parity delta for the continuation byte's low 6 bits, irregular flag kept. */
+STRINGZILLA_INLINE v128_t sz_utf8_uncased_latin_delta_v128_(v128_t source_u8x16, v128_t after_c4_u8x16,
+                                                            v128_t after_c5_u8x16, v128_t after_c6_u8x16,
+                                                            v128_t is_continuation_u8x16) {
+    v128_t low6_u8x16 = wasm_v128_and(source_u8x16, wasm_i8x16_splat(0x3F));
+    v128_t c4_u8x16 = sz_utf8_gather64_v128_(wasm_v128_load(&sz_utf8_fold_latin_c4_deltas_v128_[0]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c4_deltas_v128_[16]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c4_deltas_v128_[32]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c4_deltas_v128_[48]), low6_u8x16);
+    v128_t c5_u8x16 = sz_utf8_gather64_v128_(wasm_v128_load(&sz_utf8_fold_latin_c5_deltas_v128_[0]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c5_deltas_v128_[16]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c5_deltas_v128_[32]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c5_deltas_v128_[48]), low6_u8x16);
+    v128_t c6_u8x16 = sz_utf8_gather64_v128_(wasm_v128_load(&sz_utf8_fold_latin_c6_deltas_v128_[0]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c6_deltas_v128_[16]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c6_deltas_v128_[32]),
+                                             wasm_v128_load(&sz_utf8_fold_latin_c6_deltas_v128_[48]), low6_u8x16);
+    v128_t delta_u8x16 = wasm_i8x16_splat(0);
+    delta_u8x16 = wasm_v128_bitselect(c4_u8x16, delta_u8x16, after_c4_u8x16);
+    delta_u8x16 = wasm_v128_bitselect(c5_u8x16, delta_u8x16, after_c5_u8x16);
+    delta_u8x16 = wasm_v128_bitselect(c6_u8x16, delta_u8x16, after_c6_u8x16);
+    return wasm_v128_and(delta_u8x16, is_continuation_u8x16);
+}
+
+/** A 16-byte fold window: the chunk at <tt>src + pos</tt> plus its cross-boundary neighbours. */
+typedef struct {
+
+    /** The 16 bytes at <tt>src + pos</tt>. */
+    v128_t source_u8x16;
+
+    /** @c source_u8x16 slid up one lane, carrying the real predecessor byte, zero at <tt>pos == 0</tt>. */
+    v128_t previous_u8x16;
+
+    /** @c source_u8x16 slid down one lane, carrying the real successor byte. */
+    v128_t next_u8x16;
+} sz_utf8_uncased_window_v128_t;
+
+/** Loads the fold window at <tt>src + pos</tt>, reading one byte on each side for cross-window folds. */
+STRINGZILLA_INLINE sz_utf8_uncased_window_v128_t sz_utf8_uncased_load_window_v128_(sz_u8_t const *src, sz_size_t pos) {
+    sz_utf8_uncased_window_v128_t window;
+    window.source_u8x16 = wasm_v128_load(src + pos);
+    window.previous_u8x16 = sz_utf8_uncased_slide1up_v128_(window.source_u8x16, pos > 0 ? src[pos - 1] : 0);
+    window.next_u8x16 = sz_utf8_slide1down_v128_(window.source_u8x16, src[pos + 16]);
+    return window;
+}
+
+#pragma endregion Helpers
+
+#pragma region Per script fold strips
+
+STRINGZILLA_OUTLINED_ void sz_utf8_uncased_fold_ascii_strip_v128_(sz_u8_t const *src, sz_size_t vector_length,
+                                                                  sz_u8_t *dst) {
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_store_partial_v128_((sz_ptr_t)(dst + pos), sz_ascii_fold_v128_(wasm_v128_load(src + pos)), window);
+    }
+}
+
+STRINGZILLA_OUTLINED_ void sz_utf8_uncased_fold_western_europe_strip_v128_(sz_u8_t const *src, sz_size_t vector_length,
+                                                                           sz_u8_t *dst) {
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        v128_t after_c3_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC3));
+        v128_t folded_u8x16 = sz_ascii_fold_v128_(source_u8x16);
+        v128_t latin1_range_u8x16 = sz_utf8_in_range_v128_(source_u8x16, 0x80, 0x1F);
+        v128_t is_latin1_upper_u8x16 = wasm_v128_andnot(wasm_v128_and(after_c3_u8x16, latin1_range_u8x16),
+                                                        wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0x97)));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, is_latin1_upper_u8x16, 0x20);
+        v128_t eszett_lead_u8x16 = wasm_v128_and(wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xC3)),
+                                                 wasm_i8x16_eq(next_u8x16, wasm_i8x16_splat((sz_i8_t)0x9F)));
+        v128_t eszett_second_u8x16 = wasm_v128_and(after_c3_u8x16,
+                                                   wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0x9F)));
+        folded_u8x16 = wasm_v128_bitselect(wasm_i8x16_splat('s'), folded_u8x16,
+                                           wasm_v128_or(eszett_lead_u8x16, eszett_second_u8x16));
+        sz_store_partial_v128_((sz_ptr_t)(dst + pos), folded_u8x16, window);
+    }
+}
+
+STRINGZILLA_OUTLINED_ void sz_utf8_uncased_fold_central_europe_strip_v128_(sz_u8_t const *src, sz_size_t vector_length,
+                                                                           sz_u8_t *dst) {
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        sz_unused_(next_u8x16);
+        v128_t is_continuation_u8x16 = wasm_i8x16_eq(wasm_v128_and(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xC0)),
+                                                     wasm_i8x16_splat((sz_i8_t)0x80));
+        v128_t after_c3_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC3));
+        v128_t after_c4_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC4));
+        v128_t after_c5_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC5));
+        v128_t folded_u8x16 = sz_ascii_fold_v128_(source_u8x16);
+        v128_t latin1_range_u8x16 = sz_utf8_in_range_v128_(source_u8x16, 0x80, 0x1F);
+        v128_t is_latin1_upper_u8x16 = wasm_v128_andnot(wasm_v128_and(after_c3_u8x16, latin1_range_u8x16),
+                                                        wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0x97)));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, is_latin1_upper_u8x16, 0x20);
+        v128_t delta_u8x16 = sz_utf8_uncased_latin_delta_v128_(source_u8x16, after_c4_u8x16, after_c5_u8x16,
+                                                               wasm_i8x16_splat(0), is_continuation_u8x16);
+        folded_u8x16 = wasm_i8x16_add(folded_u8x16, wasm_v128_and(delta_u8x16, wasm_i8x16_splat(0x01)));
+        sz_store_partial_v128_((sz_ptr_t)(dst + pos), folded_u8x16, window);
+    }
+}
+
+STRINGZILLA_OUTLINED_ void sz_utf8_uncased_fold_cyrillic_strip_v128_(sz_u8_t const *src, sz_size_t vector_length,
+                                                                     sz_u8_t *dst) {
+    static sz_align_(16) sz_u8_t const offsets[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x20, 0xE0, 0, 0, 0, 0, 0};
+    v128_t offsets_lut_u8x16 = wasm_v128_load(offsets);
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        v128_t after_d0_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xD0));
+        v128_t is_d0_u8x16 = wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xD0));
+        v128_t folded_u8x16 = sz_ascii_fold_v128_(source_u8x16);
+        v128_t offset_u8x16 = wasm_v128_and(wasm_i8x16_swizzle(offsets_lut_u8x16, wasm_u8x16_shr(source_u8x16, 4)),
+                                            after_d0_u8x16);
+        folded_u8x16 = wasm_i8x16_add(folded_u8x16, offset_u8x16);
+        v128_t needs_d1_u8x16 = wasm_v128_and(is_d0_u8x16,
+                                              wasm_v128_or(sz_utf8_in_range_v128_(next_u8x16, 0x80, 0x10),
+                                                           sz_utf8_in_range_v128_(next_u8x16, 0xA0, 0x10)));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, needs_d1_u8x16, 1);
+        sz_store_partial_v128_((sz_ptr_t)(dst + pos), folded_u8x16, window);
+    }
+}
+
+STRINGZILLA_OUTLINED_ void sz_utf8_uncased_fold_greek_strip_v128_(sz_u8_t const *src, sz_size_t vector_length,
+                                                                  sz_u8_t *dst) {
+    // Greek monotonic second-byte deltas after a CE lead, indexed by `text & 0x3F`.
+    static sz_align_(16) sz_u8_t const ce_deltas[64] = {
+        0,    0,    0,    0,    0,    0,    0x26, 0,    0x25, 0x25, 0x25, 0,    0,    0,    0xFF, 0xFF, // CE 80-8F
+        0,    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, // CE 90-9F
+        0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0,    0,    0,    0,    // CE A0-AF
+        0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0};   // CE B0-BF
+    // CE→CF (+1) lead-promotion flags for second-byte classes whose lowercase lands in the CF block.
+    static sz_align_(16) sz_u8_t const ce_promotes[64] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, // CE 80-8F: 8C, 8E, 8F promote
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // CE 90-9F stay
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, // CE A0-AB promote
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        v128_t is_continuation_u8x16 = wasm_i8x16_eq(wasm_v128_and(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xC0)),
+                                                     wasm_i8x16_splat((sz_i8_t)0x80));
+        v128_t after_ce_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xCE));
+        v128_t after_cf_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xCF));
+        v128_t after_c2_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC2));
+        v128_t is_ce_lead_u8x16 = wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xCE));
+        v128_t after_ce_cont_u8x16 = wasm_v128_and(after_ce_u8x16, is_continuation_u8x16);
+        v128_t folded_u8x16 = sz_ascii_fold_v128_(source_u8x16);
+
+        v128_t deltas_lo_u8x16 = wasm_v128_load(&ce_deltas[0]);
+        v128_t deltas_1_u8x16 = wasm_v128_load(&ce_deltas[16]);
+        v128_t deltas_2_u8x16 = wasm_v128_load(&ce_deltas[32]);
+        v128_t deltas_3_u8x16 = wasm_v128_load(&ce_deltas[48]);
+        v128_t promo_lo_u8x16 = wasm_v128_load(&ce_promotes[0]);
+        v128_t promo_1_u8x16 = wasm_v128_load(&ce_promotes[16]);
+        v128_t promo_2_u8x16 = wasm_v128_load(&ce_promotes[32]);
+        v128_t promo_3_u8x16 = wasm_v128_load(&ce_promotes[48]);
+        v128_t ce_delta_u8x16 = wasm_v128_and(
+            sz_utf8_gather64_v128_(deltas_lo_u8x16, deltas_1_u8x16, deltas_2_u8x16, deltas_3_u8x16,
+                                   wasm_v128_and(source_u8x16, wasm_i8x16_splat(0x3F))),
+            after_ce_cont_u8x16);
+        folded_u8x16 = wasm_i8x16_add(folded_u8x16, ce_delta_u8x16);
+
+        v128_t final_sigma_u8x16 = wasm_v128_and(after_cf_u8x16,
+                                                 wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0x82)));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, final_sigma_u8x16, 0x01);
+        v128_t micro_second_u8x16 = wasm_v128_and(after_c2_u8x16,
+                                                  wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xB5)));
+        folded_u8x16 = wasm_v128_bitselect(wasm_i8x16_splat((sz_i8_t)0xBC), folded_u8x16, micro_second_u8x16);
+
+        // Lead rewrites computed directly from the lead + its `next` byte (cross-window safe).
+        v128_t next_promote_u8x16 = sz_utf8_gather64_v128_(promo_lo_u8x16, promo_1_u8x16, promo_2_u8x16, promo_3_u8x16,
+                                                           wasm_v128_and(next_u8x16, wasm_i8x16_splat(0x3F)));
+        v128_t promote_lead_u8x16 = wasm_v128_and(is_ce_lead_u8x16,
+                                                  wasm_i8x16_ne(next_promote_u8x16, wasm_i8x16_splat(0)));
+        v128_t micro_lead_u8x16 = wasm_v128_and(wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xC2)),
+                                                wasm_i8x16_eq(next_u8x16, wasm_i8x16_splat((sz_i8_t)0xB5)));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, promote_lead_u8x16, 0x01);
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, micro_lead_u8x16, 0x0C);
+        sz_store_partial_v128_((sz_ptr_t)(dst + pos), folded_u8x16, window);
+    }
+}
+
+STRINGZILLA_OUTLINED_ void sz_utf8_uncased_fold_armenian_strip_v128_(sz_u8_t const *src, sz_size_t vector_length,
+                                                                     sz_u8_t *dst) {
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        v128_t is_d4_u8x16 = wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xD4));
+        v128_t is_d5_u8x16 = wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xD5));
+        v128_t after_d4_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xD4));
+        v128_t after_d5_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xD5));
+        v128_t folded_u8x16 = sz_ascii_fold_v128_(source_u8x16);
+        v128_t d4_second_u8x16 = wasm_v128_and(after_d4_u8x16,
+                                               wasm_u8x16_ge(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xB1)));
+        v128_t d5_plus30_u8x16 = wasm_v128_and(after_d5_u8x16, sz_utf8_in_range_v128_(source_u8x16, 0x80, 0x10));
+        v128_t d5_minus10_u8x16 = wasm_v128_and(after_d5_u8x16, sz_utf8_in_range_v128_(source_u8x16, 0x90, 0x07));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, wasm_v128_or(d4_second_u8x16, d5_minus10_u8x16), 0xF0);
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, d5_plus30_u8x16, 0x30);
+        v128_t promotes_d4_u8x16 = wasm_v128_and(is_d4_u8x16,
+                                                 wasm_u8x16_ge(next_u8x16, wasm_i8x16_splat((sz_i8_t)0xB1)));
+        v128_t promotes_d5_u8x16 = wasm_v128_and(is_d5_u8x16, sz_utf8_in_range_v128_(next_u8x16, 0x90, 0x07));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, wasm_v128_or(promotes_d4_u8x16, promotes_d5_u8x16), 0x01);
+        sz_store_partial_v128_((sz_ptr_t)(dst + pos), folded_u8x16, window);
+    }
+}
+
+STRINGZILLA_OUTLINED_ void sz_utf8_uncased_fold_vietnamese_strip_v128_(sz_u8_t const *src, sz_size_t vector_length,
+                                                                       sz_u8_t *dst) {
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        v128_t source_u8x16 = wasm_v128_load(src + pos);
+        v128_t previous_u8x16 = sz_utf8_uncased_slide1up_v128_(source_u8x16, pos > 0 ? src[pos - 1] : 0);
+        v128_t previous2_u8x16 = sz_utf8_uncased_slide1up_v128_(previous_u8x16, pos > 1 ? src[pos - 2] : 0);
+        v128_t is_continuation_u8x16 = wasm_i8x16_eq(wasm_v128_and(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xC0)),
+                                                     wasm_i8x16_splat((sz_i8_t)0x80));
+        v128_t after_c3_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC3));
+        v128_t after_c4_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC4));
+        v128_t after_c5_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC5));
+        v128_t after_c6_u8x16 = wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC6));
+        v128_t folded_u8x16 = sz_ascii_fold_v128_(source_u8x16);
+        v128_t latin1_range_u8x16 = sz_utf8_in_range_v128_(source_u8x16, 0x80, 0x1F);
+        v128_t is_latin1_upper_u8x16 = wasm_v128_andnot(wasm_v128_and(after_c3_u8x16, latin1_range_u8x16),
+                                                        wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0x97)));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, is_latin1_upper_u8x16, 0x20);
+        v128_t delta_u8x16 = sz_utf8_uncased_latin_delta_v128_(source_u8x16, after_c4_u8x16, after_c5_u8x16,
+                                                               after_c6_u8x16, is_continuation_u8x16);
+        folded_u8x16 = wasm_i8x16_add(folded_u8x16, wasm_v128_and(delta_u8x16, wasm_i8x16_splat(0x01)));
+        v128_t after_e1_pair_u8x16 = wasm_v128_and(wasm_i8x16_eq(previous2_u8x16, wasm_i8x16_splat((sz_i8_t)0xE1)),
+                                                   sz_utf8_in_range_v128_(previous_u8x16, 0xB8, 0x04));
+        v128_t third_even_u8x16 = wasm_i8x16_eq(wasm_v128_and(source_u8x16, wasm_i8x16_splat(0x01)),
+                                                wasm_i8x16_splat(0));
+        folded_u8x16 = sz_utf8_masked_add_v128_(folded_u8x16, wasm_v128_and(after_e1_pair_u8x16, third_even_u8x16),
+                                                0x01);
+        sz_store_partial_v128_((sz_ptr_t)(dst + pos), folded_u8x16, window);
+    }
+}
+
+#pragma endregion Per script fold strips
+
+#pragma region Per script alarm strips
+
+/** Fold the first lead-danger from a window's 0/1 second-byte danger vector into <tt>*best</tt> (min). */
+STRINGZILLA_INLINE void sz_utf8_uncased_alarm_window_(v128_t danger_second_u8x16, sz_size_t pos, sz_size_t window,
+                                                      long *best) {
+    sz_u32_t bits = (sz_u32_t)wasm_i8x16_bitmask(wasm_i8x16_ne(danger_second_u8x16, wasm_i8x16_splat(0)));
+    if (window < 16) bits &= ((sz_u32_t)1 << window) - 1;
+    while (bits) {
+        sz_size_t g = pos + sz_u32_ctz(bits);
+        if (g >= 1) { // index-0 danger has its lead before the strip
+            long lead = (long)(g - 1);
+            if (*best < 0 || lead < *best) *best = lead;
+            return;
+        }
+        bits &= bits - 1;
+    }
+}
+
+STRINGZILLA_OUTLINED_ long sz_utf8_uncased_alarm_western_europe_strip_v128_(sz_u8_t const *src,
+                                                                            sz_size_t vector_length) {
+    long best = -1;
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        v128_t after_c3_u8x16 = sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xC3);
+        v128_t after_c5_u8x16 = sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xC5);
+        v128_t danger_u8x16 = wasm_v128_and(wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xBA),
+                                                          sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE1)),
+                                            sz_utf8_uncased_inrange01_v128_(next_u8x16, 0x96, 0x09));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x84),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE2)),
+                                                  wasm_v128_or(sz_utf8_uncased_eq01_v128_(next_u8x16, 0xAA),
+                                                               sz_utf8_uncased_eq01_v128_(next_u8x16, 0xAB))));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xAC),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xEF)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_c5_u8x16, sz_utf8_uncased_eq01_v128_(source_u8x16, 0xBF)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_c5_u8x16, sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB8)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_c3_u8x16, sz_utf8_uncased_eq01_v128_(source_u8x16, 0x9F)));
+        sz_utf8_uncased_alarm_window_(danger_u8x16, pos, window, &best);
+        if (best >= 0) break;
+    }
+    return best;
+}
+
+STRINGZILLA_OUTLINED_ long sz_utf8_uncased_alarm_central_europe_strip_v128_(sz_u8_t const *src,
+                                                                            sz_size_t vector_length) {
+    long best = -1;
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        v128_t source_u8x16 = wasm_v128_load(src + pos);
+        v128_t previous_u8x16 = sz_utf8_uncased_slide1up_v128_(source_u8x16, pos > 0 ? src[pos - 1] : 0);
+        v128_t after_c3_u8x16 = sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xC3);
+        v128_t after_c4_u8x16 = sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xC4);
+        v128_t after_c5_u8x16 = sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xC5);
+        v128_t danger_u8x16 = wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x84),
+                                            sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE2));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_c3_u8x16, sz_utf8_uncased_eq01_v128_(source_u8x16, 0x9F)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_c4_u8x16, sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB0)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_c4_u8x16, sz_utf8_uncased_eq01_v128_(source_u8x16, 0xBF)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_c5_u8x16, sz_utf8_uncased_eq01_v128_(source_u8x16, 0xBF)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_c5_u8x16, sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB8)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xAC),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xEF)));
+        sz_utf8_uncased_alarm_window_(danger_u8x16, pos, window, &best);
+        if (best >= 0) break;
+    }
+    return best;
+}
+
+STRINGZILLA_OUTLINED_ long sz_utf8_uncased_alarm_cyrillic_strip_v128_(sz_u8_t const *src, sz_size_t vector_length) {
+    long best = -1;
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        v128_t danger_u8x16 = wasm_v128_and(wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB2),
+                                                          sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE1)),
+                                            sz_utf8_uncased_inrange01_v128_(next_u8x16, 0x80, 0x09));
+        sz_utf8_uncased_alarm_window_(danger_u8x16, pos, window, &best);
+        if (best >= 0) break;
+    }
+    return best;
+}
+
+STRINGZILLA_OUTLINED_ long sz_utf8_uncased_alarm_greek_strip_v128_(sz_u8_t const *src, sz_size_t vector_length) {
+    long best = -1, blanket = -1;
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        v128_t source_u8x16 = wasm_v128_load(src + pos);
+        v128_t previous_u8x16 = sz_utf8_uncased_slide1up_v128_(source_u8x16, pos > 0 ? src[pos - 1] : 0);
+        v128_t after_ce_u8x16 = sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xCE);
+        v128_t after_cf_u8x16 = sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xCF);
+        v128_t second_90_b0_a2_u8x16 = wasm_v128_or(wasm_v128_or(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x90),
+                                                                 sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB0)),
+                                                    sz_utf8_uncased_eq01_v128_(source_u8x16, 0xA2));
+        v128_t danger_u8x16 = wasm_v128_and(after_ce_u8x16, second_90_b0_a2_u8x16);
+        v128_t second_9x_u8x16 = wasm_v128_or(wasm_v128_or(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x90),
+                                                           sz_utf8_uncased_eq01_v128_(source_u8x16, 0x91)),
+                                              wasm_v128_or(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x95),
+                                                           sz_utf8_uncased_eq01_v128_(source_u8x16, 0x96)));
+        v128_t second_bx_u8x16 = wasm_v128_or(wasm_v128_or(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB0),
+                                                           sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB1)),
+                                              wasm_v128_or(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB4),
+                                                           sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB5)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16,
+                                    wasm_v128_and(after_cf_u8x16, wasm_v128_or(second_9x_u8x16, second_bx_u8x16)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x84),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE2)));
+        sz_utf8_uncased_alarm_window_(danger_u8x16, pos, window, &best);
+        if (blanket < 0) {
+            v128_t lead_blanket_u8x16 = wasm_v128_or(wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xE1)),
+                                                     wasm_i8x16_eq(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xCD)));
+            int first = sz_utf8_first_set_v128_(lead_blanket_u8x16, window);
+            if (first >= 0) blanket = (long)(pos + (sz_size_t)first);
+        }
+        if (best >= 0 || blanket >= 0) break;
+    }
+    if (best < 0) return blanket;
+    if (blanket < 0) return best;
+    return best < blanket ? best : blanket;
+}
+
+STRINGZILLA_OUTLINED_ long sz_utf8_uncased_alarm_armenian_strip_v128_(sz_u8_t const *src, sz_size_t vector_length) {
+    long best = -1;
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        v128_t source_u8x16 = wasm_v128_load(src + pos);
+        v128_t previous_u8x16 = sz_utf8_uncased_slide1up_v128_(source_u8x16, pos > 0 ? src[pos - 1] : 0);
+        v128_t danger_u8x16 = wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x87),
+                                            sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xD6));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xAC),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xEF)));
+        sz_utf8_uncased_alarm_window_(danger_u8x16, pos, window, &best);
+        if (best >= 0) break;
+    }
+    return best;
+}
+
+STRINGZILLA_OUTLINED_ long sz_utf8_uncased_alarm_vietnamese_strip_v128_(sz_u8_t const *src, sz_size_t vector_length) {
+    long best = -1;
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        v128_t danger_u8x16 = wasm_v128_and(wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xBA),
+                                                          sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE1)),
+                                            sz_utf8_uncased_inrange01_v128_(next_u8x16, 0x96, 0x0A));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x9F),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xC3)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xBF),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xC5)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xAC),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xEF)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x84),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE2)));
+        v128_t is_cont_u8x16 = wasm_i8x16_eq(wasm_v128_and(source_u8x16, wasm_i8x16_splat((sz_i8_t)0xC0)),
+                                             wasm_i8x16_splat((sz_i8_t)0x80));
+        v128_t delta_u8x16 = sz_utf8_uncased_latin_delta_v128_(
+            source_u8x16, wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC4)),
+            wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC5)),
+            wasm_i8x16_eq(previous_u8x16, wasm_i8x16_splat((sz_i8_t)0xC6)), is_cont_u8x16);
+        v128_t irregular_u8x16 = wasm_v128_and(
+            wasm_i8x16_eq(wasm_v128_and(delta_u8x16, wasm_i8x16_splat((sz_i8_t)0x80)), wasm_i8x16_splat((sz_i8_t)0x80)),
+            wasm_i8x16_splat(1));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, irregular_u8x16);
+        sz_utf8_uncased_alarm_window_(danger_u8x16, pos, window, &best);
+        if (best >= 0) break;
+    }
+    return best;
+}
+
+STRINGZILLA_OUTLINED_ long sz_utf8_uncased_alarm_georgian_strip_v128_(sz_u8_t const *src, sz_size_t vector_length) {
+    long best = -1;
+    for (sz_size_t pos = 0; pos < vector_length; pos += 16) {
+        sz_size_t window = vector_length - pos < 16 ? vector_length - pos : 16;
+        sz_utf8_uncased_window_v128_t chunk = sz_utf8_uncased_load_window_v128_(src, pos);
+        v128_t source_u8x16 = chunk.source_u8x16, previous_u8x16 = chunk.previous_u8x16, next_u8x16 = chunk.next_u8x16;
+        v128_t after_e1_u8x16 = sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE1);
+        v128_t danger_u8x16 = wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB2), after_e1_u8x16);
+        danger_u8x16 = wasm_v128_or(
+            danger_u8x16, wasm_v128_and(wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0x82), after_e1_u8x16),
+                                        sz_utf8_uncased_inrange01_v128_(next_u8x16, 0xA0, 0x46)));
+        danger_u8x16 = wasm_v128_or(danger_u8x16, wasm_v128_and(sz_utf8_uncased_eq01_v128_(source_u8x16, 0xB4),
+                                                                sz_utf8_uncased_eq01_v128_(previous_u8x16, 0xE2)));
+        sz_utf8_uncased_alarm_window_(danger_u8x16, pos, window, &best);
+        if (best >= 0) break;
+    }
+    return best;
+}
+
+#pragma endregion Per script alarm strips
+
+#pragma region Scripted driver
+
+typedef void (*sz_utf8_uncased_fold_strip_v128_t_)(sz_u8_t const *, sz_size_t, sz_u8_t *);
+typedef long (*sz_utf8_uncased_alarm_strip_v128_t_)(sz_u8_t const *, sz_size_t);
+
+STRINGZILLA_INLINE sz_cptr_t sz_utf8_uncased_search_scripted_v128_(                           //
+    sz_utf8_uncased_fold_strip_v128_t_ fold, sz_utf8_uncased_alarm_strip_v128_t_ alarm,       //
+    sz_cptr_t haystack, sz_size_t haystack_length, sz_cptr_t needle, sz_size_t needle_length, //
+    sz_utf8_uncased_needle_t const *needle_metadata, sz_size_t *match_length) {
+
+    sz_size_t const folded_window_length = needle_metadata->folded_slice_length;
+    sz_cptr_t const haystack_end = haystack + haystack_length;
+    sz_size_t const offset_second = needle_metadata->probe_second;
+    sz_size_t const offset_third = needle_metadata->probe_third;
+    sz_size_t const offset_last = folded_window_length - 1;
+    sz_u8_t const probe_first = needle_metadata->folded_slice[0];
+    sz_u8_t const probe_second = needle_metadata->folded_slice[offset_second];
+    sz_u8_t const probe_third = needle_metadata->folded_slice[offset_third];
+    sz_u8_t const probe_last = needle_metadata->folded_slice[offset_last];
+
+    sz_rune_t needle_first_safe_folded_rune = 0;
+    if (alarm) sz_rune_decode_unchecked((sz_cptr_t)needle_metadata->folded_slice, &needle_first_safe_folded_rune);
+
+    // 32-byte chunks (NEON/Ice Lake granularity): finer than RVV strips so an alarmed chunk only serial-scans
+    // ~32 bytes, and the danger retreat `step = valid_starts - 2` keeps cross-chunk patterns visible.
+    enum { chunk_capacity_k = 32, fold_pad_k = 16 };
+    sz_u8_t source_buffer[chunk_capacity_k + fold_pad_k];
+    sz_u8_t folded_buffer[chunk_capacity_k + fold_pad_k];
+
+    sz_cptr_t haystack_ptr = haystack;
+    while (haystack_ptr < haystack_end) {
+        sz_size_t const available = (sz_size_t)(haystack_end - haystack_ptr);
+        if (available < folded_window_length) break;
+        sz_size_t chunk_size = available < chunk_capacity_k ? available : chunk_capacity_k;
+        sz_size_t const valid_starts = chunk_size - folded_window_length + 1;
+        sz_size_t const step = !alarm ? valid_starts : valid_starts > 2 ? valid_starts - 2 : 1;
+
+        sz_u8_t const *source = sz_utf8_uncased_load_padded_v128_(haystack_ptr, chunk_size, source_buffer,
+                                                                  chunk_capacity_k + fold_pad_k);
+
+        if (alarm) {
+            if (alarm(source, chunk_size) >= 0) {
+                sz_cptr_t match = sz_utf8_uncased_search_in_danger_zone_( //
+                    haystack, haystack_length, needle, needle_length, haystack_ptr, chunk_size,
+                    needle_first_safe_folded_rune, needle_metadata->offset_in_unfolded, match_length);
+                if (match) return match;
+                haystack_ptr += step;
+                continue;
+            }
+        }
+
+        fold(source, chunk_size, folded_buffer);
+
+        for (sz_size_t position = 0; position < valid_starts; position += 16) {
+            sz_size_t lanes = valid_starts - position < 16 ? valid_starts - position : 16;
+            v128_t match_u8x16 = wasm_i8x16_eq(wasm_v128_load(folded_buffer + position),
+                                               wasm_i8x16_splat((sz_i8_t)probe_first));
+            match_u8x16 = wasm_v128_and(match_u8x16,
+                                        wasm_i8x16_eq(wasm_v128_load(folded_buffer + position + offset_second),
+                                                      wasm_i8x16_splat((sz_i8_t)probe_second)));
+            match_u8x16 = wasm_v128_and(match_u8x16,
+                                        wasm_i8x16_eq(wasm_v128_load(folded_buffer + position + offset_third),
+                                                      wasm_i8x16_splat((sz_i8_t)probe_third)));
+            match_u8x16 = wasm_v128_and(match_u8x16,
+                                        wasm_i8x16_eq(wasm_v128_load(folded_buffer + position + offset_last),
+                                                      wasm_i8x16_splat((sz_i8_t)probe_last)));
+            sz_u32_t matches = (sz_u32_t)wasm_i8x16_bitmask(match_u8x16);
+            if (lanes < 16) matches &= ((sz_u32_t)1 << lanes) - 1;
+            while (matches) {
+                sz_size_t const candidate_offset = position + sz_u32_ctz(matches);
+                matches &= matches - 1;
+                int window_ok = 1;
+                for (sz_size_t byte_index = 0; byte_index < folded_window_length; ++byte_index)
+                    if (folded_buffer[candidate_offset + byte_index] != needle_metadata->folded_slice[byte_index]) {
+                        window_ok = 0;
+                        break;
+                    }
+                if (!window_ok) continue;
+                sz_cptr_t match = sz_utf8_uncased_verify_match_( //
+                    haystack, haystack_length, needle, needle_length,
+                    (sz_size_t)(haystack_ptr - haystack) + candidate_offset, folded_window_length,
+                    needle_metadata->offset_in_unfolded,
+                    needle_length - needle_metadata->offset_in_unfolded - needle_metadata->length_in_unfolded,
+                    match_length);
+                if (match) return match;
+            }
+        }
+        haystack_ptr += step;
+    }
+
+    if (alarm && haystack_ptr < haystack_end) {
+        sz_cptr_t match = sz_utf8_uncased_search_in_danger_zone_( //
+            haystack, haystack_length, needle, needle_length, haystack_ptr, (sz_size_t)(haystack_end - haystack_ptr),
+            needle_first_safe_folded_rune, needle_metadata->offset_in_unfolded, match_length);
+        if (match) return match;
+    }
+    *match_length = 0;
+    return STRINGZILLA_NULL_CHAR;
+}
+
+#pragma endregion Scripted driver
+
+#pragma region Case Invariance
+
+/** 32-bit movemask of two 16-byte registers: bit @c i is lane @c i of @p low_u8x16, and bit 16 + i
+ *  is lane @c i of @p high_u8x16. */
+STRINGZILLA_INLINE sz_u32_t sz_utf8_uncased_movemask_v128x2_(v128_t low_u8x16, v128_t high_u8x16) {
+    return (sz_u32_t)(sz_u16_t)wasm_i8x16_bitmask(low_u8x16) |
+           ((sz_u32_t)(sz_u16_t)wasm_i8x16_bitmask(high_u8x16) << 16);
+}
+
+STRINGZILLA_INLINE sz_cptr_t sz_utf8_find_cased_v128_(sz_cptr_t str, sz_size_t length) {
+    sz_u8_t const *text_cursor = (sz_u8_t const *)str;
+    while (length) {
+        sz_size_t block_length = length < 29 ? length : 29;
+        sz_u32_t lead_mask = block_length >= 32 ? 0xFFFFFFFFu : (((sz_u32_t)1 << block_length) - 1);
+        v128_t low_u8x16, high_u8x16;
+        if (length >= 32) { low_u8x16 = wasm_v128_load(text_cursor), high_u8x16 = wasm_v128_load(text_cursor + 16); }
+        else {
+            low_u8x16 = sz_load_partial_v128_((sz_cptr_t)text_cursor, length < 16 ? length : 16);
+            high_u8x16 = length > 16 ? sz_load_partial_v128_((sz_cptr_t)(text_cursor + 16), length - 16)
+                                     : wasm_i8x16_splat(0);
+        }
+        sz_u32_t is_upper = sz_utf8_uncased_movemask_v128x2_(sz_utf8_in_range_v128_(low_u8x16, 'A', 26),
+                                                             sz_utf8_in_range_v128_(high_u8x16, 'A', 26));
+        sz_u32_t is_lower = sz_utf8_uncased_movemask_v128x2_(sz_utf8_in_range_v128_(low_u8x16, 'a', 26),
+                                                             sz_utf8_in_range_v128_(high_u8x16, 'a', 26));
+        if (is_upper | is_lower) return sz_utf8_find_cased_serial_((sz_cptr_t)text_cursor, length);
+
+        v128_t x80_u8x16 = wasm_i8x16_splat((sz_i8_t)0x80);
+        sz_u32_t is_non_ascii = sz_utf8_uncased_movemask_v128x2_(wasm_u8x16_ge(low_u8x16, x80_u8x16),
+                                                                 wasm_u8x16_ge(high_u8x16, x80_u8x16)) &
+                                lead_mask;
+        if (is_non_ascii) {
+            v128_t xe0_u8x16 = wasm_i8x16_splat((sz_i8_t)0xE0), xf0_u8x16 = wasm_i8x16_splat((sz_i8_t)0xF0);
+            v128_t xc0_u8x16 = wasm_i8x16_splat((sz_i8_t)0xC0), xf8_u8x16 = wasm_i8x16_splat((sz_i8_t)0xF8);
+            sz_u32_t is_two = sz_utf8_uncased_movemask_v128x2_(
+                                  wasm_i8x16_eq(wasm_v128_and(low_u8x16, xe0_u8x16), xc0_u8x16),
+                                  wasm_i8x16_eq(wasm_v128_and(high_u8x16, xe0_u8x16), xc0_u8x16)) &
+                              lead_mask;
+            sz_u32_t is_three = sz_utf8_uncased_movemask_v128x2_(
+                                    wasm_i8x16_eq(wasm_v128_and(low_u8x16, xf0_u8x16), xe0_u8x16),
+                                    wasm_i8x16_eq(wasm_v128_and(high_u8x16, xf0_u8x16), xe0_u8x16)) &
+                                lead_mask;
+            sz_u32_t is_four = sz_utf8_uncased_movemask_v128x2_(
+                                   wasm_i8x16_eq(wasm_v128_and(low_u8x16, xf8_u8x16), xf0_u8x16),
+                                   wasm_i8x16_eq(wasm_v128_and(high_u8x16, xf8_u8x16), xf0_u8x16)) &
+                               lead_mask;
+            if (is_four) {
+                static sz_u8_t const seconds[5] = {0x90, 0x91, 0x96, 0x9D, 0x9E};
+                sz_u32_t hit = 0;
+                for (int value = 0; value < 5; ++value) {
+                    v128_t second_u8x16 = wasm_i8x16_splat((sz_i8_t)seconds[value]);
+                    hit |= sz_utf8_uncased_movemask_v128x2_(wasm_i8x16_eq(low_u8x16, second_u8x16),
+                                                            wasm_i8x16_eq(high_u8x16, second_u8x16));
+                }
+                if ((is_four << 1) & hit) return sz_utf8_find_cased_serial_((sz_cptr_t)text_cursor, length);
+            }
+            if (is_two) {
+                sz_u32_t is_bicameral = sz_utf8_uncased_movemask_v128x2_(
+                    sz_utf8_in_range_v128_(low_u8x16, 0xC3, 0x14), sz_utf8_in_range_v128_(high_u8x16, 0xC3, 0x14));
+                v128_t xc2_u8x16 = wasm_i8x16_splat((sz_i8_t)0xC2), xb5_u8x16 = wasm_i8x16_splat((sz_i8_t)0xB5);
+                sz_u32_t is_c2 = sz_utf8_uncased_movemask_v128x2_(wasm_i8x16_eq(low_u8x16, xc2_u8x16),
+                                                                  wasm_i8x16_eq(high_u8x16, xc2_u8x16)) &
+                                 is_two;
+                if (is_c2) {
+                    sz_u32_t is_b5 = sz_utf8_uncased_movemask_v128x2_(wasm_i8x16_eq(low_u8x16, xb5_u8x16),
+                                                                      wasm_i8x16_eq(high_u8x16, xb5_u8x16));
+                    if ((is_c2 << 1) & is_b5) return sz_utf8_find_cased_serial_((sz_cptr_t)text_cursor, length);
+                }
+                if (is_bicameral & is_two) return sz_utf8_find_cased_serial_((sz_cptr_t)text_cursor, length);
+            }
+            if (is_three) {
+                v128_t xe1_u8x16 = wasm_i8x16_splat((sz_i8_t)0xE1), xef_u8x16 = wasm_i8x16_splat((sz_i8_t)0xEF);
+                sz_u32_t is_e1 = sz_utf8_uncased_movemask_v128x2_(wasm_i8x16_eq(low_u8x16, xe1_u8x16),
+                                                                  wasm_i8x16_eq(high_u8x16, xe1_u8x16));
+                if (is_e1 & is_three) return sz_utf8_find_cased_serial_((sz_cptr_t)text_cursor, length);
+                sz_u32_t is_ef = sz_utf8_uncased_movemask_v128x2_(wasm_i8x16_eq(low_u8x16, xef_u8x16),
+                                                                  wasm_i8x16_eq(high_u8x16, xef_u8x16));
+                if (is_ef & is_three) return sz_utf8_find_cased_serial_((sz_cptr_t)text_cursor, length);
+                v128_t xe2_u8x16 = wasm_i8x16_splat((sz_i8_t)0xE2);
+                sz_u32_t is_e2 = sz_utf8_uncased_movemask_v128x2_(wasm_i8x16_eq(low_u8x16, xe2_u8x16),
+                                                                  wasm_i8x16_eq(high_u8x16, xe2_u8x16)) &
+                                 is_three;
+                if (is_e2) {
+                    sz_u32_t e2_safe = sz_utf8_uncased_movemask_v128x2_(sz_utf8_in_range_v128_(low_u8x16, 0x80, 0x04),
+                                                                        sz_utf8_in_range_v128_(high_u8x16, 0x80, 0x04));
+                    if ((is_e2 << 1) & ~e2_safe) return sz_utf8_find_cased_serial_((sz_cptr_t)text_cursor, length);
+                }
+                v128_t xea_u8x16 = wasm_i8x16_splat((sz_i8_t)0xEA);
+                sz_u32_t is_ea = sz_utf8_uncased_movemask_v128x2_(wasm_i8x16_eq(low_u8x16, xea_u8x16),
+                                                                  wasm_i8x16_eq(high_u8x16, xea_u8x16)) &
+                                 is_three;
+                if (is_ea) {
+                    sz_u32_t is_99 = sz_utf8_uncased_movemask_v128x2_(sz_utf8_in_range_v128_(low_u8x16, 0x99, 0x07),
+                                                                      sz_utf8_in_range_v128_(high_u8x16, 0x99, 0x07));
+                    sz_u32_t is_ac = sz_utf8_uncased_movemask_v128x2_(sz_utf8_in_range_v128_(low_u8x16, 0xAC, 0x03),
+                                                                      sz_utf8_in_range_v128_(high_u8x16, 0xAC, 0x03));
+                    if ((is_ea << 1) & (is_99 | is_ac))
+                        return sz_utf8_find_cased_serial_((sz_cptr_t)text_cursor, length);
+                }
+            }
+        }
+        text_cursor += block_length;
+        length -= block_length;
+    }
+    return STRINGZILLA_NULL_CHAR;
+}
+
+#pragma endregion Case Invariance
+
+STRINGZILLA_INLINE sz_cptr_t sz_utf8_uncased_search_v128_( //
+    sz_cptr_t haystack, sz_size_t haystack_length,         //
+    sz_cptr_t needle, sz_size_t needle_length,             //
+    sz_utf8_uncased_needle_t const *needle_metadata, sz_size_t *match_length) {
+
+    if (needle_length == 0) {
+        *match_length = 0;
+        return haystack;
+    }
+
+    if (needle_metadata->script == sz_utf8_uncased_rune_invariant_k) {
+        sz_cptr_t result = sz_find_v128_(haystack, haystack_length, needle, needle_length);
+        *match_length = result ? needle_length : 0;
+        return result;
+    }
+
+    switch (needle_metadata->script) {
+    case sz_utf8_uncased_rune_ascii_invariant_k:
+        return sz_utf8_uncased_search_scripted_v128_(sz_utf8_uncased_fold_ascii_strip_v128_, STRINGZILLA_NULL, haystack,
+                                                     haystack_length, needle, needle_length, needle_metadata,
+                                                     match_length);
+    case sz_utf8_uncased_rune_safe_western_europe_k:
+        return sz_utf8_uncased_search_scripted_v128_(
+            sz_utf8_uncased_fold_western_europe_strip_v128_, sz_utf8_uncased_alarm_western_europe_strip_v128_, haystack,
+            haystack_length, needle, needle_length, needle_metadata, match_length);
+    case sz_utf8_uncased_rune_safe_central_europe_k:
+        return sz_utf8_uncased_search_scripted_v128_(
+            sz_utf8_uncased_fold_central_europe_strip_v128_, sz_utf8_uncased_alarm_central_europe_strip_v128_, haystack,
+            haystack_length, needle, needle_length, needle_metadata, match_length);
+    case sz_utf8_uncased_rune_safe_cyrillic_k:
+        return sz_utf8_uncased_search_scripted_v128_(
+            sz_utf8_uncased_fold_cyrillic_strip_v128_, sz_utf8_uncased_alarm_cyrillic_strip_v128_, haystack,
+            haystack_length, needle, needle_length, needle_metadata, match_length);
+    case sz_utf8_uncased_rune_safe_greek_k:
+        return sz_utf8_uncased_search_scripted_v128_(sz_utf8_uncased_fold_greek_strip_v128_,
+                                                     sz_utf8_uncased_alarm_greek_strip_v128_, haystack, haystack_length,
+                                                     needle, needle_length, needle_metadata, match_length);
+    case sz_utf8_uncased_rune_safe_armenian_k:
+        return sz_utf8_uncased_search_scripted_v128_(
+            sz_utf8_uncased_fold_armenian_strip_v128_, sz_utf8_uncased_alarm_armenian_strip_v128_, haystack,
+            haystack_length, needle, needle_length, needle_metadata, match_length);
+    case sz_utf8_uncased_rune_safe_vietnamese_k:
+        return sz_utf8_uncased_search_scripted_v128_(
+            sz_utf8_uncased_fold_vietnamese_strip_v128_, sz_utf8_uncased_alarm_vietnamese_strip_v128_, haystack,
+            haystack_length, needle, needle_length, needle_metadata, match_length);
+    case sz_utf8_uncased_rune_safe_georgian_k:
+        return sz_utf8_uncased_search_scripted_v128_(
+            sz_utf8_uncased_fold_ascii_strip_v128_, sz_utf8_uncased_alarm_georgian_strip_v128_, haystack,
+            haystack_length, needle, needle_length, needle_metadata, match_length);
+    default: break;
+    }
+
+    return sz_utf8_uncased_search_serial_(haystack, haystack_length, needle, needle_length, needle_metadata,
+                                          match_length);
+}
+
+#if STRINGZILLA_TARGET_V128
+
+STRINGZILLA_API sz_status_t sz_utf8_uncased_search_v128(                                   //
+    sz_cptr_t haystack, sz_size_t haystack_length, sz_utf8_uncased_needle_t const *needle, //
+    sz_cptr_t *match, sz_size_t *match_length, sz_stream_t stream) {
+    sz_assert_(stream == STRINGZILLA_NULL);
+    *match = sz_utf8_uncased_search_v128_(haystack, haystack_length, needle->start, needle->length, needle,
+                                          match_length);
+    return sz_success_k;
+}
+
+STRINGZILLA_API sz_status_t sz_utf8_uncased_order_v128(sz_cptr_t a, sz_size_t a_length, sz_cptr_t b, sz_size_t b_length,
+                                                       sz_ordering_t *ordering, sz_stream_t stream) {
+    sz_assert_(stream == STRINGZILLA_NULL);
+    *ordering = sz_utf8_uncased_order_serial_(a, a_length, b, b_length);
+    return sz_success_k;
+}
+
+STRINGZILLA_API sz_status_t sz_utf8_find_cased_v128(sz_cptr_t text, sz_size_t length, sz_cptr_t *match,
+                                                    sz_stream_t stream) {
+    sz_assert_(stream == STRINGZILLA_NULL);
+    *match = sz_utf8_find_cased_v128_(text, length);
+    return sz_success_k;
+}
+
+#endif // STRINGZILLA_TARGET_V128
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif // STRINGZILLA_ARCH_WASM_V128_
+#endif // STRINGZILLA_ARCH_WASM_
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // STRINGZILLA_UTF8_UNCASED_V128_H_

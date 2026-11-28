@@ -1,0 +1,49 @@
+package lume.frontend
+
+/**
+ * StringZilla 内建表：`str.find(hay, needle)` 一类的点号调用。
+ *
+ * 语义分析和 MLIR 发射共用这一份定义，避免两边签名漂移。
+ * 所有偏移/长度都是字节单位 i64；equal 返回 bool（MLIR 侧先拿 i32 再 trunci）。
+ */
+object StrBuiltins {
+
+    data class Spec(
+        val symbol: String,
+        val arity: Int,
+        val result: String,
+        val mlirResult: String = "i64",
+    )
+
+    private val specs = mapOf(
+        "find" to Spec("lume_str_find", 2, "i64"),
+        "rfind" to Spec("lume_str_rfind", 2, "i64"),
+        "count" to Spec("lume_str_count", 2, "i64"),
+        "equal" to Spec("lume_str_equal", 2, "bool", "i32"),
+        "compare" to Spec("lume_str_compare", 2, "i64", "i32"),
+        "hash" to Spec("lume_str_hash", 2, "i64"),
+        "bytesum" to Spec("lume_str_bytesum", 1, "i64"),
+        "utf8_count" to Spec("lume_str_utf8_count", 1, "i64"),
+    )
+
+    /** 识别 `str.<name>(...)`；其他调用返回 null。 */
+    fun of(call: Call): Spec? {
+        val field = call.callee as? Field ?: return null
+        if ((field.target as? Ident)?.name != "str") return null
+        return specs[field.name]
+    }
+
+    /** 需要在模块头部声明的全部外部符号。 */
+    val declarations: List<String>
+        get() = buildList {
+            add("func.func private @lume_str_len(!llvm.ptr) -> i64")
+            specs.values.distinctBy { it.symbol }.forEach { spec ->
+                val args = when (spec.symbol) {
+                    "lume_str_hash" -> "!llvm.ptr, i64, i64"
+                    "lume_str_bytesum", "lume_str_utf8_count" -> "!llvm.ptr, i64"
+                    else -> "!llvm.ptr, i64, !llvm.ptr, i64"
+                }
+                add("func.func private @${spec.symbol}($args) -> ${spec.mlirResult}")
+            }
+        }
+}

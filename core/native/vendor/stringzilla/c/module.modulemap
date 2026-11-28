@@ -1,0 +1,11 @@
+// Only the C API umbrella is exposed as a Clang module for now. The C++ wrapper
+// (stringzilla.hpp) and the heavy templated headers don't build cleanly as Clang
+// modules against current libstdc++ yet, so C++ stays on textual includes.
+//
+// The Swift artifact copies `c/` and `include/` into one header root beside this map,
+// so the `#include "stringzilla/<...>.h"` umbrella includes inside `stringzilla.h`
+// resolve as in every other build, which passes `-I c -I include`.
+module StringZillaC {
+    header "stringzilla/stringzilla.h"
+    export *
+}

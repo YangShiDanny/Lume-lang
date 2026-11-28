@@ -1,0 +1,99 @@
+/*
+ * Lume 的 StringZilla C shim。
+ *
+ * 这里不链接 StringZilla 的静态库，而是直接包含需要的 C 99 头文件，调用其中的
+ * serial/SWAR 内核（STRINGZILLA_HEADER_ONLY=1）。这样做的原因：
+ *   1. vendor 源码完整保留，离线可复现；
+ *   2. 只编译 Lume 实际用到的 find/compare/hash/utf8 几个族，构建快；
+ *   3. Zig 运行时只需要一组稳定的 lume_sz_* C ABI，不被 StringZilla 的
+ *      每架构内核符号表和链接器 LTO 行为绑架。
+ *
+ * 当前启用 serial/SWAR 后端；SIMD capability 的 vendor 源码仍在仓库中，
+ * 后续可在 CMake 版静态库链接稳定后切换到 dispatch 版。
+ */
+
+#define STRINGZILLA_HEADER_ONLY 1
+#define STRINGZILLA_WITH_LIBC 1
+#define STRINGZILLA_TARGET_SERIAL 1
+#define STRINGZILLA_TARGET_WESTMERE 0
+#define STRINGZILLA_TARGET_GOLDMONT 0
+#define STRINGZILLA_TARGET_HASWELL 0
+#define STRINGZILLA_TARGET_SKYLAKE 0
+#define STRINGZILLA_TARGET_ICELAKE 0
+
+#include "stringzilla/types.h"
+#include "stringzilla/capabilities.h"
+#include "stringzilla/compare.h"
+#include "stringzilla/find.h"
+#include "stringzilla/hash.h"
+#include "stringzilla/utf8_runes.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define LUME_SZ_EXPORT __attribute__((visibility("default")))
+#else
+#define LUME_SZ_EXPORT
+#endif
+
+LUME_SZ_EXPORT int lume_sz_version_major(void) { return STRINGZILLA_VERSION_MAJOR; }
+LUME_SZ_EXPORT int lume_sz_version_minor(void) { return STRINGZILLA_VERSION_MINOR; }
+LUME_SZ_EXPORT int lume_sz_version_patch(void) { return STRINGZILLA_VERSION_PATCH; }
+
+LUME_SZ_EXPORT sz_status_t lume_sz_capabilities_enabled_cpu(sz_capability_t *capabilities) {
+    return sz_capabilities_enabled_cpu(capabilities);
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_find_best(
+    sz_cptr_t haystack, sz_size_t haystack_length, sz_cptr_t needle, sz_size_t needle_length,
+    sz_cptr_t *match, sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    return sz_find_serial(haystack, haystack_length, needle, needle_length, match, stream);
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_rfind_best(
+    sz_cptr_t haystack, sz_size_t haystack_length, sz_cptr_t needle, sz_size_t needle_length,
+    sz_cptr_t *match, sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    return sz_rfind_serial(haystack, haystack_length, needle, needle_length, match, stream);
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_find_byte_best(
+    sz_cptr_t haystack, sz_size_t haystack_length, sz_cptr_t needle,
+    sz_cptr_t *match, sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    return sz_find_byte_serial(haystack, haystack_length, needle, match, stream);
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_equal_best(
+    sz_cptr_t a, sz_cptr_t b, sz_size_t length, sz_bool_t *equal,
+    sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    return sz_equal_serial(a, b, length, equal, stream);
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_order_best(
+    sz_cptr_t a, sz_size_t a_length, sz_cptr_t b, sz_size_t b_length,
+    sz_ordering_t *ordering, sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    return sz_order_serial(a, a_length, b, b_length, ordering, stream);
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_hash_best(
+    sz_cptr_t text, sz_size_t length, sz_u64_t seed, sz_u64_t *hash,
+    sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    return sz_hash_serial(text, length, seed, hash, stream);
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_bytesum_best(
+    sz_cptr_t text, sz_size_t length, sz_u64_t *checksum,
+    sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    return sz_bytesum_serial(text, length, checksum, stream);
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_utf8_count_best(
+    sz_cptr_t text, sz_size_t length, sz_size_t *count,
+    sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    return sz_utf8_count_serial(text, length, count, stream);
+}
