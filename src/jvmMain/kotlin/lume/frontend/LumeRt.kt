@@ -14,6 +14,8 @@ import java.nio.charset.StandardCharsets
 /** 原生运行时绑定异常。 */
 class LumeRtException(message: String) : Exception(message)
 
+private const val LUME_RT_ABI_VERSION = 1
+
 /** GPU 后端，优先级严格为 CUDA > oneAPI > Vulkan。 */
 enum class GpuBackend(val label: String, val code: Int) {
     NONE("none", 0),
@@ -83,6 +85,7 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private val lookup: SymbolLookup = SymbolLookup.libraryLookup(libraryPath, arena)
     private val logStub: MemorySegment
 
+    private val rtAbiVersion: MethodHandle
     private val rtInit: MethodHandle
     private val rtShutdown: MethodHandle
     private val rtError: MethodHandle
@@ -93,6 +96,7 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private val ffiClose: MethodHandle
     private val logSet: MethodHandle
     private val logEmit: MethodHandle
+    private val logDropped: MethodHandle
     private val gpuCount: MethodHandle
     private val gpuKind: MethodHandle
     private val gpuName: MethodHandle
@@ -112,6 +116,7 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private val mathFn = HashMap<String, MethodHandle>()
 
     init {
+        rtAbiVersion = down("lume_rt_abi_version", INT)
         rtInit = down("lume_rt_init", INT)
         rtShutdown = down("lume_rt_shutdown", null)
         rtError = down("lume_rt_error", PTR)
@@ -122,6 +127,7 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         ffiClose = down("lume_ffi_close", null, PTR)
         logSet = down("lume_log_set_callback", null, PTR, PTR)
         logEmit = down("lume_log", null, INT, PTR, LONG, PTR, LONG)
+        logDropped = down("lume_log_dropped_count", LONG)
         gpuCount = down("lume_gpu_backend_count", INT)
         gpuKind = down("lume_gpu_backend_kind", INT, INT)
         gpuName = down("lume_gpu_backend_name", PTR, INT)
@@ -189,6 +195,10 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     // ------------------------------------------------------------ 生命周期
 
     fun start() {
+        val abi = invoke(rtAbiVersion) as Int
+        if (abi != LUME_RT_ABI_VERSION) {
+            throw LumeRtException("运行时 ABI 版本不匹配：宿主=$LUME_RT_ABI_VERSION runtime=$abi")
+        }
         val rc = invoke(rtInit) as Int
         if (rc != 0) throw LumeRtException("lume_rt_init 返回 $rc")
         invoke(logSet, logStub, MemorySegment.NULL)
@@ -304,6 +314,8 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         invoke(logEmit, level, t, target.toByteArray(StandardCharsets.UTF_8).size.toLong(),
             m, message.toByteArray(StandardCharsets.UTF_8).size.toLong())
     }
+
+    fun droppedLogs(): Long = invoke(logDropped) as Long
 
     // ------------------------------------------------------------ GPU
 

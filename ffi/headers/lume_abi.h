@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* ABI 版本由 Kotlin/JVM 与 Kotlin/Native 在启动时校验；结构或语义变化必须递增。 */
+#define LUME_RT_ABI_VERSION 1
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -61,6 +64,7 @@ typedef void (*lume_log_callback)(
 typedef int64_t (*lume_kernel_fn)(int64_t, int64_t, int64_t, int64_t);
 
 /* 生命周期 */
+uint32_t lume_rt_abi_version(void);
 int lume_rt_init(void);
 void lume_rt_shutdown(void);
 const char* lume_rt_error(void);
@@ -92,12 +96,14 @@ void lume_math_exp_batch(const double* src, double* dst, size_t n);
 void lume_log_set_callback(lume_log_callback cb, void* user_data);
 void lume_log(lume_log_level level, const char* target, size_t target_len,
               const char* message, size_t message_len);
+/* SPSC 环满时热路径丢事件并计数；语义是"绝不阻塞生产者"。 */
+uint64_t lume_log_dropped_count(void);
 
-/* 字符串：字符操作走 StringZilla，长度显式、不拷贝；未找到返回 (size_t)-1 */
-size_t lume_str_find(const char* hay, size_t hay_len, const char* needle, size_t needle_len);
-size_t lume_str_rfind(const char* hay, size_t hay_len, const char* needle, size_t needle_len);
-size_t lume_str_find_byte(const char* hay, size_t hay_len, unsigned char byte);
-size_t lume_str_count(const char* hay, size_t hay_len, const char* needle, size_t needle_len);
+/* 字符串：字符操作走 StringZilla，长度显式、不拷贝；未找到返回 -1（i64） */
+int64_t lume_str_find(const char* hay, size_t hay_len, const char* needle, size_t needle_len);
+int64_t lume_str_rfind(const char* hay, size_t hay_len, const char* needle, size_t needle_len);
+int64_t lume_str_find_byte(const char* hay, size_t hay_len, unsigned char byte);
+int64_t lume_str_count(const char* hay, size_t hay_len, const char* needle, size_t needle_len);
 int lume_str_equal(const char* a, size_t a_len, const char* b, size_t b_len);
 int lume_str_compare(const char* a, size_t a_len, const char* b, size_t b_len);
 uint64_t lume_str_hash(const char* text, size_t length, uint64_t seed);

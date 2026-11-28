@@ -1,3 +1,39 @@
-target/
+# Gradle / Kotlin
 .gradle/
+.kotlin/
 build/
+*/build/
+out/
+*.class
+
+# Kotlin/Native cinterop 生成的绑定
+.kotlin-native/
+cinterop/
+
+# Rust 历史实验残留（源码已删除，若本地仍有 target/ 一并忽略）
+target/
+Cargo.lock
+
+# 本地工具链与产物（默认下载到用户目录，但也允许放在仓库内）
+llvm-root/
+zig-root/
+mlir-root/
+lume-native/
+*.a
+*.so
+*.dylib
+*.dll
+*.kexe
+*.exe
+
+# 编辑器与系统
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# 测试与临时输出
+*.log
+tmp/
+scratch/

@@ -82,6 +82,10 @@ extern "c" fn log(x: f64) f64;
 extern "c" fn sqrt(x: f64) f64;
 extern "c" fn pow(x: f64, y: f64) f64;
 extern "c" fn tan(x: f64) f64;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+/// C ABI 版本，必须与 ffi/headers/lume_abi.h 的 LUME_RT_ABI_VERSION 一致。
+pub const abi_version: u32 = 1;
 
 // ---------------------------------------------------------------- 全局状态
 
@@ -119,6 +123,10 @@ const FnHandle = struct {
 const LibHandle = struct {
     lib: std.DynLib,
 };
+
+export fn lume_rt_abi_version() u32 {
+    return abi_version;
+}
 
 export fn lume_rt_init() c_int {
     if (inited) return @intFromEnum(Status.ok);
@@ -492,6 +500,7 @@ var log_cb: ?LogCallback = null;
 var log_user: ?*anyopaque = null;
 var log_thread: ?std.Thread = null;
 var log_stop = std.atomic.Value(bool).init(false);
+var log_dropped = std.atomic.Value(u64).init(0);
 
 const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
@@ -517,7 +526,11 @@ export fn lume_log_set_callback(cb: ?LogCallback, user_data: ?*anyopaque) void {
 
 fn emitEvent(level: LogLevel, target: []const u8, msg: []const u8) void {
     const h = log_head.load(.monotonic);
-    if (h -% log_tail.load(.acquire) >= ring_capacity) return; // 满则丢，绝不阻塞热路径
+    if (h -% log_tail.load(.acquire) >= ring_capacity) {
+        // 明确语义：环满时丢事件并计数，绝不阻塞生产者。
+        _ = log_dropped.fetchAdd(1, .monotonic);
+        return;
+    }
     const ev = &log_ring[h % ring_capacity];
     ev.level = level;
     ev.target_len = @min(target.len, ev.target.len);
@@ -530,6 +543,10 @@ fn emitEvent(level: LogLevel, target: []const u8, msg: []const u8) void {
 /// 热路径只做两次 memcpy + 一次 release store，无格式化、无分配、无锁。
 export fn lume_log(level: LogLevel, target: [*]const u8, target_len: usize, msg: [*]const u8, msg_len: usize) void {
     emitEvent(level, target[0..target_len], msg[0..msg_len]);
+}
+
+export fn lume_log_dropped_count() u64 {
+    return log_dropped.load(.monotonic);
 }
 
 fn logConsumerDrain() void {
@@ -625,10 +642,20 @@ fn probeBackend(i: usize) bool {
     return ok;
 }
 
+fn gpuDisabledByEnv() bool {
+    const raw = getenv("LUME_GPU_DISABLE") orelse return false;
+    const value = std.mem.span(raw);
+    return std.ascii.eqlIgnoreCase(value, "all") or
+        std.ascii.eqlIgnoreCase(value, "1") or
+        std.ascii.eqlIgnoreCase(value, "true");
+}
+
 fn gpuProbe() void {
     gpu_count = 0;
     gpu_available = .{ false, false, false };
-    for (0..3) |i| _ = probeBackend(i);
+    if (!gpuDisabledByEnv()) {
+        for (0..3) |i| _ = probeBackend(i);
+    }
     emitEvent(.info, "lume.gpu", "backend probe complete");
 }
 
