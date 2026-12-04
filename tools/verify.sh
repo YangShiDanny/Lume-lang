@@ -162,4 +162,37 @@ if [ -f "$REPRC_SRC" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- struct 具名返回槽断言
+echo "=> 8. struct 具名返回槽（跨函数返回 llvm.struct 并取字段）"
+STRUCT_RET_SRC="$ROOT/examples/struct_return_showcase.lux"
+if [ -f "$STRUCT_RET_SRC" ]; then
+    STRUCT_RET_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$STRUCT_RET_SRC" --main answer --emit-only 2>/dev/null)
+    STRUCT_RET_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$STRUCT_RET_SRC" --main answer --out "$OUT/struct_return" 2>/dev/null | tail -1)
+    if [ "$STRUCT_RET_VAL" = "6" ] && [[ "$STRUCT_RET_EMIT" == *'-> !llvm.struct<(i64, i64, i64)>'* ]]; then
+        echo "   [PASS] struct 返回槽 (结果=6, 函数签名返回 llvm.struct)"
+    else
+        echo "   [FAIL] struct 返回槽异常: value='$STRUCT_RET_VAL'" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- ASCII 大小写内建断言
+echo "=> 9. str.to_lower/to_upper ASCII 大小写内建"
+CASE_SRC="$ROOT/examples/str_case_showcase.lux"
+if [ -f "$CASE_SRC" ]; then
+    CASE_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$CASE_SRC" --main answer --emit-only 2>/dev/null)
+    CASE_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$CASE_SRC" --main answer --out "$OUT/str_case" 2>/dev/null | tail -1)
+    if [ "$CASE_VAL" = "1712" ] && [[ "$CASE_EMIT" == *'lume_str_to_lower'* ]] &&
+       [[ "$CASE_EMIT" == *'lume_str_to_upper'* ]]; then
+        echo "   [PASS] ASCII 大小写内建 (结果=1712, 两个 runtime 符号已调用)"
+    else
+        echo "   [FAIL] ASCII 大小写内建异常: value='$CASE_VAL'" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

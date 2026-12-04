@@ -94,6 +94,11 @@ var inited = false;
 var last_error: [1024]u8 = undefined;
 var last_error_len: usize = 0;
 
+// ASCII 大小写转换的输出缓冲：字符串字面量在只读段，不能原地改。
+// 4 个 buffer 轮换，避免同一表达式里连续两次转换互相覆盖（与 lume_rt_error 同样的非线程安全约定）。
+var case_bufs: [4][4096]u8 = undefined;
+var case_buf_round: usize = 0;
+
 fn setError(comptime fmt: []const u8, args: anytype) void {
     const s = std.fmt.bufPrint(&last_error, fmt, args) catch "unknown error";
     last_error_len = s.len;
@@ -461,6 +466,31 @@ export fn lume_str_upper_ascii(buf: [*]u8, len: usize) void {
     for (buf[0..len]) |*c| {
         if (c.* >= 'a' and c.* <= 'z') c.* -= 32;
     }
+}
+
+/// 大小写转换的公开入口：从输入拷贝 len 字节到轮换 buffer，原地转换后补 NUL 返回。
+/// 输入是 NUL 结尾的 Lume 字符串；返回指针只在下一次转换（或 4 次后回绕）前有效。
+fn caseConvert(src: [*]const u8, len: usize, to_upper: bool) [*:0]u8 {
+    const slot = case_buf_round % case_bufs.len;
+    case_buf_round += 1;
+    const buf = &case_bufs[slot];
+    const n = @min(len, buf.len - 1);
+    @memcpy(buf[0..n], src[0..n]);
+    buf[n] = 0;
+    if (to_upper) {
+        lume_str_upper_ascii(buf, n);
+    } else {
+        lume_str_lower_ascii(buf, n);
+    }
+    return @ptrCast(buf);
+}
+
+export fn lume_str_to_lower(src: [*]const u8, len: usize) [*:0]u8 {
+    return caseConvert(src, len, false);
+}
+
+export fn lume_str_to_upper(src: [*]const u8, len: usize) [*:0]u8 {
+    return caseConvert(src, len, true);
 }
 
 /// Lume 字符串都以 NUL 结尾；前端对非常量字符串用这个取长度。

@@ -25,7 +25,7 @@ Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生�
 | 错误 | `lume_rt_error` | 见 §5 缓冲区生命周期 |
 | FFI | `lume_ffi_open/sym/bind/call/close` | bind 一次、call 多次；`argc` 上限 8 |
 | 数学 | `lume_math_{sin,cos,tan,exp,log,sqrt,pow}_exact` 及 `_fast` / `_batch` | exact 走系统 libm；fast 走 LLVM 内建，约 1 ULP；batch 为显式 4 路 |
-| 字符串 | `lume_str_find/rfind/count/equal/compare/hash/bytesum/utf8_count/lower_ascii/upper_ascii/len/caps/version` | 长度显式传入，不依赖 NUL；未找到返回 `-1`（i64） |
+| 字符串 | `lume_str_find/rfind/count/equal/compare/hash/bytesum/utf8_count/lower_ascii/upper_ascii/to_lower/to_upper/len/caps/version` | 长度显式传入，不依赖 NUL；未找到返回 `-1`（i64） |
 | 日志 | `lume_log_set_callback` / `lume_log` / `lume_log_dropped_count` | 热路径只编码不格式化；回调在后台线程；环满丢事件并计数 |
 | GPU | `lume_gpu_backend_count/kind/name/active_backend/register_kernel/launch_i64` | CUDA → oneAPI → Vulkan 探测；无库回落到 CPU kernel |
 
@@ -51,6 +51,8 @@ Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生�
   `lume_log_dropped_count()`。
 - 日志回调发生在**后台消费线程**，不是产生日志的线程；回调内不得调用 `lume_rt_shutdown`。
 - `lume_ffi_*` 返回的句柄由调用方负责 `lume_ffi_close`（`bind` 句柄随 library 句柄释放）。
+- `lume_str_to_lower` / `lume_str_to_upper` 返回指向运行时**静态轮换 buffer** 的指针
+  （4 槽 × 4096 字节，非线程安全），在下一次转换调用或 4 次回绕后失效；调用方不得保存或释放。
 - 所有 `const char*` 输入只在调用期间有效；运行时不会持有传入指针。
 - GPU kernel 统一签名 `int64_t(int64_t,int64_t,int64_t,int64_t)`；f32/f64 按位模式传入。
 

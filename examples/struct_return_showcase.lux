@@ -1,0 +1,17 @@
+# struct 具名返回槽端到端验收
+# 返回槽类型不能作为 memref 元素类型，走 SSA 直接返回 llvm.struct。
+
+@repr(C)
+struct Vec3:
+    x: i64
+    y: i64
+    z: i64
+
+make_vec = () -> (v: Vec3):
+    v = Vec3 { x: 1, y: 2, z: 3 }
+    v
+
+answer = () -> (r: i64):
+    v = make_vec()
+    r = v.x + v.y + v.z
+    r

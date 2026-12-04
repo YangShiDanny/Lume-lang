@@ -1,6 +1,6 @@
 # Lume 项目 TODO
 
-> 更新：2026-11-28 · 状态以 `tools/verify.sh` 端到端验证和 `examples/str_showcase.lux` 为准。
+> 更新：2026-12-04 · 状态以 `tools/verify.sh` 端到端验证和 `examples/str_showcase.lux` 为准。
 > 图例：✅ 已完成 · 🚧 WIP（已开工，未收尾）· ⬜ 未完成（规划中）
 
 ---
@@ -47,6 +47,8 @@
 - [x] **struct 构造与字段访问落地**：`emitStructInit` 用 `llvm.insertvalue`、`emitField` 用 `llvm.extractvalue` 替换 `undef` 占位（按声明顺序索引）；修复 FloatLit 发射 bug（`"$e.value"` → `"${e.value}"`，`syntax_showcase` 的 f64 常量不再非法）。`examples/struct_showcase.lux` 返回 9，固化进 `verify.sh` 第 6 组断言
 - [x] **@repr(C) C ABI 字段宽度**：`SemanticInfo` 保存 `structReprC` 集合；`mlirStructType` 对 repr(C) 的 `u32` 发 `i32`、`u64/usize` 发 `i64`，并在 insert/extract 两侧做 trunci/extsi 宽度适配。`examples/reprc_showcase.lux` 返回 2，固化进 `verify.sh` 第 7 组断言
 - [x] **性能基准** `tools/bench-stringzilla.sh` + `docs/benchmarks.md`：实测当前 serial/SWAR shim 的 `find` 5.04 GB/s vs glibc memmem 10.15 GB/s（0.50x，因 AVX2 未启用）、utf8 计数 1.10x；如实记录差距，对应 SIMD dispatch WIP
+- [x] **struct 具名返回槽落地**：`mlirType` 把具名 struct 映射为 `!llvm.struct<...>`（原先错误回退成 `i64`）；struct/`!llvm.ptr` 返回槽改走 SSA，不再用非法 `memref<1x!llvm.struct<...>>`/`memref<1x!llvm.ptr>`；`zero()` 对 struct 发 `llvm.mlir.undef`。`examples/struct_return_showcase.lux` 跨函数返回 Vec3 并取字段求和得 6，固化进 `verify.sh` 第 8 组断言
+- [x] **ASCII 大小写内建** `str.to_lower/str.to_upper`：runtime 侧 `lume_str_to_lower/to_upper` 把只读字面量拷贝到 4 槽轮换静态 buffer 后原地 ASCII 转换（非线程安全、指针下次调用前有效）；`StrBuiltins` + `MlirEmitter.emitStrCall` 全链路接线。`examples/str_case_showcase.lux` 返回 1712，固化进 `verify.sh` 第 9 组断言；`docs/syntax.md` 与 `docs/runtime-abi.md` 同步
 
 ---
 
@@ -58,9 +60,9 @@
 - [ ] **StringZilla SIMD dispatch 链接**：vendor 里的 AVX2/AVX-512 内核已内置，但静态库在当前 10MB `/tmp` 与链接器内存限制下会被打爆；当前先走稳定的 header-only serial/SWAR shim
 - [ ] **StringZilla GPU 批量 API**：源码已 vendor 且许可证已打包，但 CUDA/HIP/Metal 内核面向 `strs.*` 批量 tape 操作；评估见 docs/stringzilla-gpu.md，尚未接入 Lume 内建
 - [ ] **字符串长度追踪**：字面量直接用全局数组长度，普通 `str` 值靠 `lume_str_len`（依赖 NUL 结尾）；计划给 `str` 类型携带显式长度元数据
-- [ ] **Unicode 字符操作**：StringZilla 已有 `utf8_uncased_fold / graphemes / wordbreaks / norm / sentences` 内核，尚未逐项暴露成 Lume 内建；大小写转换目前只有 ASCII 原地版本
+- [ ] **Unicode 字符操作**：StringZilla 已有 `utf8_uncased_fold / graphemes / wordbreaks / norm / sentences` 内核，尚未逐项暴露成 Lume 内建；ASCII 大小写已由 `str.to_lower/to_upper` 覆盖，Unicode case folding 仍待接入
 - [ ] **StringZilla 批量字符串 API**：`strings_to_tape` / `sort` / `intersect` / `levenshtein` 引擎尚未做成 Lume 侧集合操作
-- [ ] **struct 具名返回槽**：`syntax_showcase.lux` 的 `make_vec = () -> (v: Vec3)` 仍失败——返回槽走 `memref`，而 `memref<1x!llvm.struct<...>>` 是非法元素类型；需改用 `llvm.alloca` + `llvm.store/load`（MLIR 23 语法 `llvm.store %v, %p : <valueTy>, !llvm.ptr` 已实测）。tuple/struct 模式匹配也未真正解构
+- [ ] **tuple/struct 模式匹配**：`bindPatternVars` / `bindPattern` 对 `TuplePat`/`StructPat` 目前只按声明顺序绑定变量，没有真正 `llvm.extractvalue` 解构；具名返回槽本身已修复
 - [ ] **StringZilla SIMD dispatch 后重跑基准**：启用 AVX2/AVX-512 后 `find` 预期追平 glibc；另补 Panama FFI 调用开销测量，分离算法吞吐与 FFI 边界成本
 
 ---
@@ -93,6 +95,8 @@ EXPECTED=14 bash tools/verify.sh examples/auto_unroll_showcase.lux   # 自动 af
 EXPECTED=328350 bash tools/verify.sh examples/large_loop_showcase.lux # 大循环保护
 EXPECTED=9 bash tools/verify.sh examples/struct_showcase.lux   # struct 字段访问
 EXPECTED=2 bash tools/verify.sh examples/reprc_showcase.lux    # @repr(C) 宽度
+EXPECTED=6 bash tools/verify.sh examples/struct_return_showcase.lux # struct 具名返回槽
+EXPECTED=1712 bash tools/verify.sh examples/str_case_showcase.lux # ASCII 大小写内建
 bash tools/test-boundaries.sh                         # 四类边界，6/6
 bash tools/bench-stringzilla.sh                       # StringZilla 吞吐基准
 java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \

@@ -1,0 +1,20 @@
+# ASCII 大小写内建端到端验收
+# str.to_lower / str.to_upper 从只读字面量拷贝到 runtime 轮换 buffer 后原地转换。
+# 结果用 str.equal / str.bytesum 做可断言的标量返回。
+
+answer = () -> (r: i64):
+    lo = str.to_lower("HeLLo Lume")
+    up = str.to_upper("HeLLo Lume")
+    # "hello lume" 字节和 = 999，"HELLO LUME" = 711；两式相等断言各 +1，合计 1712
+    lo_sum = str.bytesum(lo)
+    up_sum = str.bytesum(up)
+    eq_lo = if str.equal(lo, "hello lume"):
+        1
+    else:
+        0
+    eq_up = if str.equal(up, "HELLO LUME"):
+        1
+    else:
+        0
+    r = lo_sum + up_sum + eq_lo + eq_up
+    r

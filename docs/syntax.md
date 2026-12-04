@@ -480,8 +480,11 @@ ord   = str.compare("abc", "abd")           # -1 / 0 / 1
 chars = str.utf8_count("你好")               # 码点数（不是字节数）
 h     = str.hash("lume", 0)                 # 第三参数是 seed
 sum   = str.bytesum("A")                    # 校验和
+lower = str.to_lower("HeLLo")               # ASCII 小写 -> "hello"
+upper = str.to_upper("HeLLo")               # ASCII 大写 -> "HELLO"
 ```
 
 - 偏移/长度按**字节**计，返回 `i64`；`equal` 返回 `bool`，`compare` 返回 `i64`。
 - `str` 内建只接受 `str` 类型参数；字符串字面量直接用全局数组长度，其他 `str` 值通过 `@lume_str_len` 取长度。
+- `to_lower/to_upper` 只做 ASCII（`A-Z/a-z`）转换；运行时把输入拷贝到 4 个轮换静态 buffer 后原地转换，返回指针仅在下一次转换前有效（非线程安全，与 `lume_rt_error` 同约定）。Unicode 大小写折叠仍是 WIP。
 - 实现位于 `core/native/lume_rt.zig`（`lume_str_*` C ABI）、`core/native/lume_stringzilla_shim.c`（StringZilla header-only serial/SWAR 内核）与 `core/native/vendor/stringzilla/`（v6 源码，含 SIMD dispatch）。

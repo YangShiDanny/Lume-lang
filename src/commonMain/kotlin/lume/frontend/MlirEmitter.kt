@@ -44,6 +44,9 @@ class MlirEmitter {
         sb.appendLine("module {")
         // 统一 GPU 运算入口：后端差异全部封装在 Zig 运行时内部
         sb.appendLine("  func.func private @lume_gpu_launch_i64(!llvm.ptr, i64, i64, i64, i64, i64) -> i64")
+        // 语义分析内置但无函数体的外部内建，发射时必须声明，否则 MLIR 符号验证失败。
+        sb.appendLine("  func.func private @thread_id() -> i64")
+        sb.appendLine("  func.func private @read_file(!llvm.ptr) -> !llvm.ptr")
         StrBuiltins.declarations.forEach { sb.appendLine("  $it") }
         for (d in module.decls) {
             when (d) {
@@ -71,8 +74,17 @@ class MlirEmitter {
         "u32", "u64", "usize", "index" -> "i64"
         "str", "Ptr", "Array" -> "!llvm.ptr"
         "()" -> ""
-        else -> "i64"
+        // 具名 struct 必须映射为 llvm.struct 聚合体，否则返回槽/签名会退化成
+        // memref<1xi64> 承载 struct 值，MLIR 验证报类型不匹配。
+        else -> if (t.name in info.structFields) mlirStructType(t.name) else "i64"
     }
+
+    /**
+     * memref 只承载标量；llvm.struct 聚合体与 !llvm.ptr 都不是合法 memref 元素类型。
+     * 这些类型的返回槽/可变绑定走 SSA（重新绑定），不做 memref.alloca。
+     */
+    private fun needsSsaSlot(ty: String): Boolean =
+        ty.startsWith("!llvm.struct") || ty == "!llvm.ptr"
 
     /** C ABI 字段宽度：u32 -> i32、usize/u64 -> i64；其余沿用 Lume 默认映射。 */
     private fun mlirFieldType(t: TypeRef, cAbi: Boolean): String = when {
@@ -92,6 +104,8 @@ class MlirEmitter {
         ty == "!llvm.ptr" -> fresh().also { sb.appendLine("  $it = llvm.mlir.null : !llvm.ptr") }
         ty == "i1" -> constant("false", ty)
         isFloat(ty) -> constant("0.0", ty)
+        // llvm.struct 没有 arith.constant 形式，用 undef 做零值占位。
+        ty.startsWith("!llvm.struct") -> fresh().also { sb.appendLine("  $it = llvm.mlir.undef : $ty") }
         else -> constant("0", ty)
     }
 
@@ -156,15 +170,19 @@ class MlirEmitter {
         val ret = if (retTy == null) "" else " -> $retTy"
         sb.appendLine("func.func @${f.name}($params)$ret {")
 
-        // 返回槽是位置即权限中的“可写位”，用 memref 承载。
+        // 返回槽是位置即权限中的“可写位”，标量用 memref 承载。
+        // struct/聚合体不能作为 memref 元素类型（memref<1x!llvm.struct<...>> 非法），
+        // 改走 SSA：只在 varTypes 登记类型，函数体对槽名的赋值/尾部表达式
+        // 直接产出 llvm.struct 值，由函数退出块返回。
         f.fn.sig.returns?.forEach { slot ->
             val ty = mlirType(slot.ty)
+            varTypes[slot.name] = ty
+            if (needsSsaSlot(ty)) return@forEach
             val ptr = fresh()
             sb.appendLine("  $ptr = memref.alloca() : memref<1x$ty>")
             val z = zero(ty)
             sb.appendLine("  memref.store $z, $ptr[${indexZero()}] : memref<1x$ty>")
             storage[slot.name] = ptr to ty
-            varTypes[slot.name] = ty
         }
 
         val exit = label()
@@ -433,7 +451,8 @@ class MlirEmitter {
         }
         // hash 的第二个参数是 seed，bytesum/utf8_count 只有一个字符串参数。
         val stringArgCount = if (spec.symbol in setOf(
-                "lume_str_hash", "lume_str_bytesum", "lume_str_utf8_count"
+                "lume_str_hash", "lume_str_bytesum", "lume_str_utf8_count",
+                "lume_str_to_lower", "lume_str_to_upper"
             )) 1 else 2
         val emitted = e.args.mapIndexed { i, arg ->
             val v = emitExpr(arg) ?: throw MlirEmitException("str 参数没有值")
@@ -462,7 +481,8 @@ class MlirEmitter {
                 val seed = emitExpr(e.args[1]) ?: throw MlirEmitException("hash seed 没有值")
                 values += asI64(EmitValue(seed.first, seed.second)); types += "i64"
             }
-            "lume_str_bytesum", "lume_str_utf8_count" -> addStr(0)
+            "lume_str_bytesum", "lume_str_utf8_count",
+            "lume_str_to_lower", "lume_str_to_upper" -> addStr(0)
             else -> { addStr(0); addStr(1) }
         }
         val v = fresh()
@@ -472,6 +492,7 @@ class MlirEmitter {
         )
         return when {
             spec.mlirResult == spec.result -> v to spec.result
+            spec.mlirResult == "!llvm.ptr" -> v to "!llvm.ptr"
             spec.mlirResult == "i32" && spec.result == "bool" -> {
                 val b = fresh()
                 sb.appendLine("  $b = arith.trunci $v : i32 to i1")
