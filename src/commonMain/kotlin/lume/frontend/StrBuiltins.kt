@@ -69,4 +69,21 @@ object ArrayBuiltins {
         if ((field.target as? Ident)?.name != "array") return null
         return field.name.takeIf { it == "vadd" || it == "vmul" }
     }
+
+    /** 识别原地逐元素运算 `array.iadd/imul(a, b)`：结果写回 a 的 buffer，不新分配。 */
+    fun inplaceOp(call: Call): String? {
+        val field = call.callee as? Field ?: return null
+        if ((field.target as? Ident)?.name != "array") return null
+        return field.name.takeIf { it == "iadd" || it == "imul" }
+    }
+
+    /** 识别 SLEEF 批量数学 `array.sin/cos/exp/log/sqrt(a)`：单 f64 数组，原地写回。 */
+    fun mathOp(call: Call): String? {
+        val field = call.callee as? Field ?: return null
+        if ((field.target as? Ident)?.name != "array") return null
+        return field.name.takeIf { it in setOf("sin", "cos", "exp", "log", "sqrt") }
+    }
+
+    /** 批量数学对应的 runtime 符号。 */
+    fun mathSymbol(op: String): String = "lume_math_${op}_batch8"
 }

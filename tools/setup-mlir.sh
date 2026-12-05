@@ -121,17 +121,36 @@ if [ ! -s "$SZ_OBJ" ] || [ "$SZ_SHIM" -nt "$SZ_OBJ" ] || \
         -c "$SZ_SHIM" -o "$SZ_OBJ"
 fi
 
+SLEEF_SHIM="$ROOT_DIR/core/native/lume_sleef_shim.c"
+SLEEF_OBJ="$BASE/scratch/lume_sleef_shim.o"
+SLEEF_SRC="$ROOT_DIR/core/native/vendor/sleef"
+mkdir -p "$BASE/scratch"
+if [ ! -s "$SLEEF_OBJ" ] || [ "$SLEEF_SHIM" -nt "$SLEEF_OBJ" ]; then
+    echo "==> 编译 SLEEF shim $SLEEF_OBJ"
+    cc -std=c11 -O2 -g0 -fPIC -I"$SLEEF_SRC/include" \
+        -c "$SLEEF_SHIM" -o "$SLEEF_OBJ"
+fi
+
 RT="$BASE/lume-native/liblume_rt.so"
 ZIG_OBJ="$BASE/scratch/lume_rt.o"
-if [ ! -s "$RT" ] || [ "$ROOT_DIR/core/native/lume_rt.zig" -nt "$RT" ] || [ "$SZ_OBJ" -nt "$RT" ]; then
-    echo "==> 编译 $RT（含 StringZilla）"
+if [ ! -s "$RT" ] || [ "$ROOT_DIR/core/native/lume_rt.zig" -nt "$RT" ] || \
+   [ "$SZ_OBJ" -nt "$RT" ] || [ "$SLEEF_OBJ" -nt "$RT" ]; then
+    echo "==> 编译 $RT（含 StringZilla + SLEEF）"
     mkdir -p "$(dirname "$RT")"
     export LD_LIBRARY_PATH="$ZIG_ROOT/usr/lib:${LD_LIBRARY_PATH:-}"
     export ZIG_LIB_DIR="$ZIG_ROOT/usr/lib/zig"
     "$ZIG" build-obj -OReleaseFast -fPIC -lc \
         -femit-bin="$ZIG_OBJ" "$ROOT_DIR/core/native/lume_rt.zig"
-    cc -shared -o "$RT" "$ZIG_OBJ" "$SZ_OBJ" -lc -lffi -lm
+    cc -shared -o "$RT" "$ZIG_OBJ" "$SZ_OBJ" "$SLEEF_OBJ" -lc -lffi -lm -ldl
 fi
+
+# SLEEF shim 通过 dladdr 在 liblume_rt.so 同目录查找 libsleef.so.4 / libtlfloat.so.1。
+# 随运行时一起分发，避免依赖系统安装或 LD_LIBRARY_PATH。
+for so in libsleef.so libsleef.so.4 libsleef.so.4.0.0 libtlfloat.so libtlfloat.so.1 libtlfloat.so.1.15.0; do
+    if [ -e "$SLEEF_SRC/lib/$so" ]; then
+        cp -a "$SLEEF_SRC/lib/$so" "$(dirname "$RT")/$so" 2>/dev/null || true
+    fi
+done
 
 echo "LUME_MLIR_BIN=$OFFICIAL/bin"
 echo "LD_LIBRARY_PATH=$LIBDIR"

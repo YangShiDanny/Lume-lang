@@ -27,10 +27,19 @@ class MlirEmitter {
     private var currentRetTy: String? = null
     private var blockTerminated = false
 
-    fun emit(module: Module, info: SemanticInfo, entry: String? = null): String {
+    /** 安全模式：对无法静态证明合法的下标发 cf.assert。--no-bounds-check 可全局关闭。 */
+    private var boundsCheck = true
+
+    /** 归纳变量范围 [lo, hi) + 绑定时的 SSA；SSA 变化说明变量被重绑，消除失效。 */
+    private data class Bound(val lo: Long, val hi: Long, val ssa: String)
+    /** 循环归纳变量范围，用于边界检查消除；嵌套循环用栈式保存/恢复。 */
+    private val inductionBounds = LinkedHashMap<String, Bound>()
+
+    fun emit(module: Module, info: SemanticInfo, entry: String? = null, boundsCheck: Boolean = true): String {
         this.info = info
         funcs = info.functions
         constTypes = info.globals.mapValues { (_, t) -> mlirType(t) }
+        this.boundsCheck = boundsCheck
 
         sb.clear()
         stringGlobals.clear()
@@ -39,6 +48,7 @@ class MlirEmitter {
         env = LinkedHashMap()
         varTypes = LinkedHashMap()
         storage = LinkedHashMap()
+        inductionBounds.clear()
 
         sb.appendLine("// LumeC generated MLIR | dialects: func, arith, cf, scf, affine, memref, linalg, llvm")
         sb.appendLine("#map1d = affine_map<(d0) -> (d0)>")
@@ -50,6 +60,10 @@ class MlirEmitter {
         sb.appendLine("  func.func private @thread_id() -> i64")
         sb.appendLine("  func.func private @read_file(!llvm.ptr) -> !llvm.ptr")
         StrBuiltins.declarations.forEach { sb.appendLine("  $it") }
+        // SLEEF 批量数学：8×f64，src/dst 均为 double*，第三参数为元素数。
+        for (op in listOf("sin", "cos", "exp", "log", "sqrt")) {
+            sb.appendLine("  func.func private @${ArrayBuiltins.mathSymbol(op)}(!llvm.ptr, !llvm.ptr, i64)")
+        }
         for (d in module.decls) {
             when (d) {
                 is FnDecl -> emitFn(d)
@@ -540,6 +554,69 @@ class MlirEmitter {
         return out to outTy
     }
 
+    /**
+     * 原地逐元素运算 `array.iadd/imul(a, b)`：把结果写回 a 的 buffer，不新分配 memref。
+     * 左数组同时作为 linalg.generic 的 ins[0] 和 outs[0]，逐元素并行读写同一位置是合法的。
+     * 因为 memref 是引用语义，返回的 SSA 就是 a 自身，后续对 a 的读取自然看到更新后的值。
+     */
+    private fun emitInplaceBinary(op: String, e: Call): Pair<String, String> {
+        if (e.args.size != 2) throw MlirEmitException("array.$op 需要 2 个数组参数")
+        val a = emitExpr(e.args[0]) ?: throw MlirEmitException("array.$op 左数组没有值")
+        val b = emitExpr(e.args[1]) ?: throw MlirEmitException("array.$op 右数组没有值")
+        val arrA = parseArrayType(a.second) ?: throw MlirEmitException("array.$op 左参数必须是数组")
+        val arrB = parseArrayType(b.second) ?: throw MlirEmitException("array.$op 右参数必须是数组")
+        val (n, elemTy) = arrA
+        if (arrB.first != n || arrB.second != elemTy) {
+            throw MlirEmitException("array.$op 要求等长同元素类型：$n x $elemTy / ${arrB.first} x ${arrB.second}")
+        }
+        val arithOp = when (op) {
+            "iadd" -> if (isFloat(elemTy)) "addf" else "addi"
+            "imul" -> if (isFloat(elemTy)) "mulf" else "muli"
+            else -> throw MlirEmitException("未知原地运算: $op")
+        }
+        val outTy = arrayType(n, elemTy)
+        sb.appendLine(
+            "  linalg.generic {indexing_maps = [#map1d, #map1d, #map1d], " +
+                "iterator_types = [\"parallel\"]} " +
+                "ins(${a.first}, ${b.first} : ${a.second}, ${b.second}) " +
+                "outs(${a.first} : $outTy) {"
+        )
+        sb.appendLine("  ^bb0(%lhs: $elemTy, %rhs: $elemTy, %.out: $elemTy):")
+        val result = fresh()
+        sb.appendLine("    $result = arith.$arithOp %lhs, %rhs : $elemTy")
+        sb.appendLine("    linalg.yield $result : $elemTy")
+        sb.appendLine("  }")
+        // 返回左数组 SSA 本身：memref 引用语义，不产生新分配。
+        return a.first to outTy
+    }
+
+    /**
+     * SLEEF 批量数学 `array.sin/cos/exp/log/sqrt(a)`：
+     * 把 f64 数组的连续 buffer 同时作为 src/dst 传给 runtime 的 batch8 ABI，
+     * 原地写回并返回同一 memref SSA（零分配）。
+     */
+    private fun emitMathBatch(op: String, e: Call): Pair<String, String> {
+        if (e.args.size != 1) throw MlirEmitException("array.$op 需要 1 个数组参数")
+        val a = emitExpr(e.args[0]) ?: throw MlirEmitException("array.$op 参数没有值")
+        val arrA = parseArrayType(a.second)
+            ?: throw MlirEmitException("array.$op 只接受 Array<f64>，实际 ${a.second}")
+        val (n, elemTy) = arrA
+        if (elemTy != "f64") {
+            throw MlirEmitException("array.$op 只接受 Array<f64>（SLEEF batch8 为 f64 ABI），实际 $elemTy")
+        }
+        val sym = ArrayBuiltins.mathSymbol(op)
+        // memref -> 连续地址(index) -> i64 -> !llvm.ptr
+        val idx = fresh()
+        sb.appendLine("  $idx = memref.extract_aligned_pointer_as_index ${a.first} : ${a.second} -> index")
+        val raw = fresh()
+        sb.appendLine("  $raw = builtin.unrealized_conversion_cast $idx : index to i64")
+        val ptr = fresh()
+        sb.appendLine("  $ptr = llvm.inttoptr $raw : i64 to !llvm.ptr")
+        val cn = constant(n.toString(), "i64")
+        sb.appendLine("  func.call @$sym($ptr, $ptr, $cn) : (!llvm.ptr, !llvm.ptr, i64) -> ()")
+        return a.first to a.second
+    }
+
     private fun emitCall(e: Call): Pair<String, String>? {
         val strSpec = StrBuiltins.of(e)
         if (strSpec != null) return emitStrCall(e, strSpec)
@@ -547,6 +624,10 @@ class MlirEmitter {
         if (reduce != null) return emitArrayReduce("array.$reduce", e)
         val vectorOp = ArrayBuiltins.vectorOp(e)
         if (vectorOp != null) return emitVectorBinary(vectorOp, e)
+        val inplaceOp = ArrayBuiltins.inplaceOp(e)
+        if (inplaceOp != null) return emitInplaceBinary(inplaceOp, e)
+        val mathOp = ArrayBuiltins.mathOp(e)
+        if (mathOp != null) return emitMathBatch(mathOp, e)
         val name = (e.callee as? Ident)?.name
             ?: throw MlirEmitException("只支持直接调用具名函数")
         if (name == "println") {
@@ -691,6 +772,36 @@ class MlirEmitter {
         return v to "i64"
     }
 
+    /**
+     * 边界检查消除：能静态证明 0 <= i < len 时不发 cf.assert，否则安全模式下发。
+     * 两类可证明的下标：
+     *   1) 整数字面量，且编译期与数组静态长度比较合法；
+     *   2) 循环归纳变量，其范围 [lo,hi) 满足 lo>=0 && hi<=len，且 SSA 未被重绑。
+     */
+    private fun indexProvenSafe(e: Index, len: Int): Boolean {
+        val ix = e.index
+        if (ix is IntLit) return ix.value in 0L until len.toLong()
+        if (ix is Ident) {
+            val b = inductionBounds[ix.name] ?: return false
+            if (b.lo < 0 || b.hi > len.toLong()) return false
+            // 变量被重新赋值后 env 里不再是归纳变量的原始 SSA，不能消除
+            return env[ix.name] == b.ssa
+        }
+        return false
+    }
+
+    private fun emitBoundsCheck(idx: String, len: Int) {
+        val c0 = constant("0", "index")
+        val cn = constant("$len", "index")
+        val ge = fresh()
+        sb.appendLine("  $ge = arith.cmpi sge, $idx, $c0 : index")
+        val lt = fresh()
+        sb.appendLine("  $lt = arith.cmpi slt, $idx, $cn : index")
+        val ok = fresh()
+        sb.appendLine("  $ok = arith.andi $ge, $lt : i1")
+        sb.appendLine("  cf.assert $ok, \"lume: array index out of bounds\"")
+    }
+
     private fun emitIndex(e: Index): Pair<String, String> {
         val target = emitExpr(e.target) ?: throw MlirEmitException("索引目标没有值")
         val index = emitExpr(e.index) ?: throw MlirEmitException("索引下标没有值")
@@ -702,6 +813,7 @@ class MlirEmitter {
                 sb.appendLine("  $cast = arith.index_cast ${index.first} : ${index.second} to index")
                 cast
             }
+            if (boundsCheck && !indexProvenSafe(e, arr.first)) emitBoundsCheck(idx, arr.first)
             val v = fresh()
             sb.appendLine("  $v = memref.load ${target.first}[$idx] : ${target.second}")
             return v to arr.second
@@ -938,6 +1050,7 @@ class MlirEmitter {
         val savedEnv = LinkedHashMap(env)
         val savedTypes = LinkedHashMap(varTypes)
         val savedStorage = LinkedHashMap(storage)
+        val savedBounds = LinkedHashMap(inductionBounds)
         val loopVar = fresh()
         sb.appendLine("  $loopVar = arith.index_cast %i : index to i64")
 
@@ -952,6 +1065,10 @@ class MlirEmitter {
                 } else {
                     env[pat.name] = loopVar
                     varTypes[pat.name] = "i64"
+                    // 常量边界 Range 循环：记录归纳变量范围供下标检查消除。
+                    if (loLit != null && hiLit != null) {
+                        inductionBounds[pat.name] = Bound(loLit, hiLit, loopVar)
+                    }
                 }
             }
             is WildcardPat -> Unit
@@ -974,6 +1091,7 @@ class MlirEmitter {
         sb.appendLine("}")
 
         env = savedEnv; varTypes = savedTypes; storage = savedStorage
+        inductionBounds.clear(); inductionBounds.putAll(savedBounds)
         if (accName != null) {
             env[accName] = result
             varTypes[accName] = "i64"

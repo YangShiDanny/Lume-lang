@@ -56,8 +56,8 @@ class LumePipeline(private val mlirLib: String) {
         return info
     }
 
-    fun emit(module: Module, info: SemanticInfo, entry: String?): String = try {
-        MlirEmitter().emit(module, info, entry)
+    fun emit(module: Module, info: SemanticInfo, entry: String?, boundsCheck: Boolean = true): String = try {
+        MlirEmitter().emit(module, info, entry, boundsCheck)
     } catch (e: MlirEmitException) {
         throw CompileException(Stage.EMIT, e.message ?: "MLIR 生成失败")
     }
@@ -125,11 +125,11 @@ class LumePipeline(private val mlirLib: String) {
     }
 
     /** 完整生命周期：源码 -> 结果 */
-    fun compile(source: String, entry: String?, outDir: File?, rt: LumeRt? = null): CompileResult {
+    fun compile(source: String, entry: String?, outDir: File?, rt: LumeRt? = null, boundsCheck: Boolean = true): CompileResult {
         val tokens = lex(source)
         val module = parse(tokens)
         val info = analyze(module)
-        val mlir = emit(module, info, entry)
+        val mlir = emit(module, info, entry, boundsCheck)
         val actualEntry = entry ?: info.functions.keys.firstOrNull()
             ?: throw CompileException(Stage.EMIT, "找不到可执行入口")
 

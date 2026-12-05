@@ -84,6 +84,18 @@ extern "c" fn pow(x: f64, y: f64) f64;
 extern "c" fn tan(x: f64) f64;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
+// ---------------------------------------------------------------- SLEEF（C shim 动态加载）
+// shim 负责 dlopen vendor 库、CPU 特性检测与 AVX-512/AVX2 分发；
+// 缺库或无 SIMD 时它自身标量回落，因此这些 extern 始终安全可调用。
+extern "c" fn lume_sleef_backend() [*:0]const u8;
+extern "c" fn lume_sleef_ready() c_int;
+extern "c" fn lume_sleef_selftest() c_int;
+extern "c" fn lume_sleef_sin_batch8(src: [*]const f64, dst: [*]f64, n: c_int) void;
+extern "c" fn lume_sleef_cos_batch8(src: [*]const f64, dst: [*]f64, n: c_int) void;
+extern "c" fn lume_sleef_exp_batch8(src: [*]const f64, dst: [*]f64, n: c_int) void;
+extern "c" fn lume_sleef_log_batch8(src: [*]const f64, dst: [*]f64, n: c_int) void;
+extern "c" fn lume_sleef_sqrt_batch8(src: [*]const f64, dst: [*]f64, n: c_int) void;
+
 /// C ABI 版本，必须与 ffi/headers/lume_abi.h 的 LUME_RT_ABI_VERSION 一致。
 pub const abi_version: u32 = 1;
 
@@ -313,6 +325,36 @@ export fn lume_math_exp_batch(src: [*]const f64, dst: [*]f64, n: usize) void {
         dst[i + 3] = r[3];
     }
     while (i < n) : (i += 1) dst[i] = @exp(src[i]);
+}
+
+// ---------------------------------------------------------------- SLEEF batch8 ABI
+/// 数学后端名："sleef-avx512" / "sleef-avx2" / "none"（--runtime-info 诊断用）。
+export fn lume_math_backend() [*:0]const u8 {
+    return lume_sleef_backend();
+}
+export fn lume_math_sleef_ready() c_int {
+    return lume_sleef_ready();
+}
+/// 0 = 全部通过, 1 = 数值不符, 2 = 未加载库, 3 = CPU 无 SIMD。
+export fn lume_math_sleef_selftest() c_int {
+    return lume_sleef_selftest();
+}
+
+/// 8 路 f64 批量数学：SLEEF SIMD（AVX-512 优先，AVX2 次之），缺失时标量回落。
+export fn lume_math_sin_batch8(src: [*]const f64, dst: [*]f64, n: usize) void {
+    lume_sleef_sin_batch8(src, dst, @intCast(n));
+}
+export fn lume_math_cos_batch8(src: [*]const f64, dst: [*]f64, n: usize) void {
+    lume_sleef_cos_batch8(src, dst, @intCast(n));
+}
+export fn lume_math_exp_batch8(src: [*]const f64, dst: [*]f64, n: usize) void {
+    lume_sleef_exp_batch8(src, dst, @intCast(n));
+}
+export fn lume_math_log_batch8(src: [*]const f64, dst: [*]f64, n: usize) void {
+    lume_sleef_log_batch8(src, dst, @intCast(n));
+}
+export fn lume_math_sqrt_batch8(src: [*]const f64, dst: [*]f64, n: usize) void {
+    lume_sleef_sqrt_batch8(src, dst, @intCast(n));
 }
 
 // ---------------------------------------------------------------- 字符串：StringZilla

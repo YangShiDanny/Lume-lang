@@ -307,4 +307,140 @@ if [ -f "$PREFIX_SRC" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- 编译期优化 pass
+echo "=> 16. 编译期优化：常量折叠 / CSE / LICM"
+OPT_SRC="$ROOT/examples/compiler_opt_showcase.lux"
+MLIR_OPT="$HOME/WorkBuddy/tmp/LumeLang/LLVM-23.1.5-Linux-X64/bin/mlir-opt"
+if [ -f "$OPT_SRC" ] && [ -x "$MLIR_OPT" ]; then
+    OPT_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$OPT_SRC" --main answer --out "$OUT/compiler_opt" 2>/dev/null | tail -1)
+    OPT_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$OPT_SRC" --main answer --emit-only 2>/dev/null)
+    # emitter 原始 IR 里 const_fold 有 muli+addi（未折叠），cse_test 循环体内两处 i*i。
+    EMIT_MUL=$(printf '%s' "$OPT_EMIT" | grep -c 'arith.muli' || true)
+
+    # 单独跑前四个编译期 pass（不展开、不降级），观察结构变化。
+    printf '%s\n' "$OPT_EMIT" > "$OUT/compiler_opt_emit.mlir"
+    "$MLIR_OPT" --pass-pipeline='builtin.module(func.func(canonicalize),func.func(cse),func.func(loop-invariant-code-motion),func.func(affine-loop-invariant-code-motion))' \
+        "$OUT/compiler_opt_emit.mlir" -o "$OUT/compiler_opt_opted.mlir" 2>/dev/null
+    # (a) 常量折叠：const_fold 函数体变成单一常量 14
+    FOLDED=$(awk '/func.func @const_fold/,/^  }/' "$OUT/compiler_opt_opted.mlir" | grep -c 'arith.constant 14' || true)
+    # (b) CSE：cse_test 里 i*i 只算一次（一个 muli，两处引用）
+    CSE_MUL=$(awk '/func.func @cse_test/,/^  }/' "$OUT/compiler_opt_opted.mlir" | grep -c 'arith.muli' || true)
+    # (c) LICM：n*7 出现在 affine.for 之前（循环外）
+    LICM_OK=$(awk '/func.func @licm_test/,/^  }/' "$OUT/compiler_opt_opted.mlir" | \
+        awk '/arith.muli/{mul=NR} /affine.for/{loop=NR} END{print (mul>0 && loop>0 && mul<loop) ? 1 : 0}')
+
+    if [ "$OPT_VAL" = "216" ] && [ "$EMIT_MUL" -ge 4 ] && [ "$FOLDED" -ge 1 ] &&
+       [ "$CSE_MUL" -eq 1 ] && [ "$LICM_OK" = "1" ]; then
+        echo "   [PASS] 编译期优化 (216; emit mul=$EMIT_MUL -> CSE mul=$CSE_MUL; 常量14折叠; LICM 外提)"
+    else
+        echo "   [FAIL] 编译期优化异常: value='$OPT_VAL' emit_mul=$EMIT_MUL folded=$FOLDED cse_mul=$CSE_MUL licm=$LICM_OK" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- 数组原地运算（避免临时分配）
+echo "=> 17. 数组原地运算 array.iadd/imul（复用左 buffer）"
+INPLACE_SRC="$ROOT/examples/array_inplace_showcase.lux"
+if [ -f "$INPLACE_SRC" ]; then
+    INPLACE_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$INPLACE_SRC" --main answer --out "$OUT/array_inplace" 2>/dev/null | tail -1)
+    INPLACE_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$INPLACE_SRC" --main answer --emit-only 2>/dev/null)
+    # 原地 linalg.generic 的 outs 必须是左数组 SSA（同一 SSA 同时出现在 ins[0] 与 outs）。
+    printf '%s\n' "$INPLACE_EMIT" > "$OUT/array_inplace_emitted.mlir"
+    INPLACE_OK=$(env -u PYTHONPATH /usr/bin/python3 - "$OUT/array_inplace_emitted.mlir" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+pat = re.compile(r'linalg\.generic \{indexing_maps = \[#map1d, #map1d, #map1d\].*ins\(%(\w+), %(\w+) :.*outs\(%(\w+) :')
+print(sum(1 for a, _b, c in pat.findall(text) if a == c))
+PY
+)
+    if [ "$INPLACE_VAL" = "198" ] && [ "$INPLACE_OK" -ge 2 ]; then
+        echo "   [PASS] 数组原地运算 (198, 2 条 linalg.generic outs 复用左 buffer)"
+    else
+        echo "   [FAIL] 数组原地运算异常: value='$INPLACE_VAL' inplace_outs=$INPLACE_OK" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- SLEEF 批量数学
+echo "=> 18. SLEEF batch8 数学后端（AVX-512/AVX2，5 算子 × 4 种长度）"
+if [ -f "$ROOT/tools/verify-sleef.sh" ]; then
+    SLEEF_LOG="$OUT/sleef.log"
+    if bash "$ROOT/tools/verify-sleef.sh" > "$SLEEF_LOG" 2>&1 && \
+       grep -q '=> SLEEF batch8 全部断言通过' "$SLEEF_LOG"; then
+        echo "   [PASS] SLEEF batch8 ($(grep -m1 '^backend=' "$SLEEF_LOG"))"
+    else
+        echo "   [FAIL] SLEEF batch8 验证失败" >&2
+        tail -12 "$SLEEF_LOG" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- SLEEF 语言层内建
+echo "=> 19. array.sin/cos/exp/log/sqrt（SLEEF 语言层批量数学）"
+MATH_SRC="$ROOT/examples/array_math_showcase.lux"
+if [ -f "$MATH_SRC" ]; then
+    MATH_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$MATH_SRC" --main answer --out "$OUT/array_math" 2>/dev/null | tail -1)
+    MATH_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$MATH_SRC" --main answer --emit-only 2>/dev/null)
+    printf '%s\n' "$MATH_EMIT" > "$OUT/array_math_emitted.mlir"
+    MATH_EMIT_CALLS=$(grep -cE 'func.call @lume_math_.*_batch8' "$OUT/array_math_emitted.mlir" || true)
+    # LLVM IR：5 个 batch8 调用，src/dst 必须是同一 SSA（原地语义）。
+    MATH_LL_CALLS=$(env -u PYTHONPATH /usr/bin/python3 - "$OUT/array_math/verify.ll" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+pat = re.compile(r'call void @lume_math_\w+_batch8\(ptr (%\w+), ptr (%\w+), i64 3\)')
+print(sum(1 for a, b in pat.findall(text) if a == b))
+PY
+)
+    if [ "$MATH_VAL" = "5" ] && [ "$MATH_EMIT_CALLS" -eq 5 ] && [ "$MATH_LL_CALLS" -eq 5 ]; then
+        echo "   [PASS] array 批量数学 (5/5; emit 5 个 func.call; LLVM IR 5 个原地 batch8 调用)"
+    else
+        echo "   [FAIL] array 批量数学异常: value='$MATH_VAL' emit=$MATH_EMIT_CALLS ll_inplace=$MATH_LL_CALLS" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- 边界检查消除
+echo "=> 20. 数组下标边界检查 + 编译期消除"
+BOUNDS_SRC="$ROOT/examples/bounds_check_showcase.lux"
+if [ -f "$BOUNDS_SRC" ]; then
+    BOUNDS_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$BOUNDS_SRC" --main answer --out "$OUT/bounds_check" 2>/dev/null | tail -1)
+    java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$BOUNDS_SRC" --main answer --emit-only 2>/dev/null > "$OUT/bounds_emitted.mlir"
+    java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$BOUNDS_SRC" --main answer --emit-only --no-bounds-check 2>/dev/null > "$OUT/bounds_nocheck.mlir"
+    # 每个函数体内的 cf.assert 数：safe_const/safe_loop 应为 0（消除），unsafe_index 为 1（保留）。
+    BOUNDS_PER_FUNC=$(env -u PYTHONPATH /usr/bin/python3 - "$OUT/bounds_emitted.mlir" <<'PY'
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+starts = [(i, re.match(r'func\.func @(\w+)', l).group(1)) for i, l in enumerate(lines)
+          if re.match(r'func\.func @', l)]
+counts = {}
+for k, (start, name) in enumerate(starts):
+    end = starts[k + 1][0] if k + 1 < len(starts) else len(lines)
+    counts[name] = '\n'.join(lines[start:end]).count('cf.assert')
+ok = (counts.get('safe_const') == 0 and counts.get('safe_loop') == 0
+      and counts.get('unsafe_index') == 1)
+print('1' if ok else '0', counts)
+PY
+)
+    BOUNDS_OK=$(printf '%s' "$BOUNDS_PER_FUNC" | awk '{print $1}')
+    BOUNDS_NOCHECK=$(grep -c 'cf.assert' "$OUT/bounds_nocheck.mlir" || true)
+    # cf.assert 在 convert-cf-to-llvm 后变成 puts + abort()
+    BOUNDS_LL=$(grep -cE 'call void @abort\(\)' "$OUT/bounds_check/verify.ll" 2>/dev/null || true)
+    if [ "$BOUNDS_VAL" = "110" ] && [ "$BOUNDS_OK" = "1" ] && \
+       [ "$BOUNDS_NOCHECK" -eq 0 ] && [ "$BOUNDS_LL" -ge 1 ]; then
+        echo "   [PASS] 边界检查消除 (110; safe=0/0, unsafe=1; nocheck=0; LLVM abort=$BOUNDS_LL)"
+    else
+        echo "   [FAIL] 边界检查异常: value='$BOUNDS_VAL' per_func='$BOUNDS_PER_FUNC' nocheck=$BOUNDS_NOCHECK abort=$BOUNDS_LL" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

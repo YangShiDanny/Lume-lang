@@ -1,0 +1,56 @@
+# SLEEF 语言层内建验收：array.sin/cos/exp/log/sqrt 把 f64 数组直接送进 batch8。
+# 全部选用精确可表示的结果，避免浮点比较误差：
+#   sqrt([4,9,16]) -> [2,3,4]      sum=9
+#   cos([0,0,0])   -> [1,1,1]      sum=3
+#   sin([0,0,0])   -> [0,0,0]      sum=0
+#   exp([0,0,0])   -> [1,1,1]      sum=3
+#   log([1,1,1])   -> [0,0,0]      sum=0
+# 每项通过得 1，期望 answer() == 5。
+
+check = () -> (ok: i64):
+    a = Array[4.0, 9.0, 16.0]
+    array.sqrt(a)
+    s1 = array.sum(a)
+
+    b = Array[0.0, 0.0, 0.0]
+    array.cos(b)
+    s2 = array.sum(b)
+
+    c = Array[0.0, 0.0, 0.0]
+    array.sin(c)
+    s3 = array.sum(c)
+
+    d = Array[0.0, 0.0, 0.0]
+    array.exp(d)
+    s4 = array.sum(d)
+
+    e = Array[1.0, 1.0, 1.0]
+    array.log(e)
+    s5 = array.sum(e)
+
+    c1 = if s1 == 9.0:
+        1
+    else:
+        0
+    c2 = if s2 == 3.0:
+        1
+    else:
+        0
+    c3 = if s3 == 0.0:
+        1
+    else:
+        0
+    c4 = if s4 == 3.0:
+        1
+    else:
+        0
+    c5 = if s5 == 0.0:
+        1
+    else:
+        0
+    ok = c1 + c2 + c3 + c4 + c5
+    ok
+
+answer = () -> (v: i64):
+    v = check()
+    v

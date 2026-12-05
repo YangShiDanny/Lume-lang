@@ -53,8 +53,21 @@ cc -std=c11 -O2 -g0 -fPIC \
   -I"$ROOT/core/native/vendor/stringzilla/include" \
   -c "$ROOT/core/native/lume_stringzilla_shim.c" \
   -o "$OUT/lume_stringzilla_shim.o"
+cc -std=c11 -O2 -g0 -fPIC \
+  -I"$ROOT/core/native/vendor/sleef/include" \
+  -c "$ROOT/core/native/lume_sleef_shim.c" \
+  -o "$OUT/lume_sleef_shim.o"
 rm -f "$OUT/liblume_rt.a"
-ar rcs "$OUT/liblume_rt.a" "$OUT/lume_rt.o" "$OUT/lume_stringzilla_shim.o"
+ar rcs "$OUT/liblume_rt.a" "$OUT/lume_rt.o" "$OUT/lume_stringzilla_shim.o" "$OUT/lume_sleef_shim.o"
+
+# SLEEF 动态库随 native 产物分发（仅 Linux x86_64；macOS 走标量回落）。
+if [ "$PLATFORM" = linux ]; then
+  for so in libsleef.so libsleef.so.4 libsleef.so.4.0.0 \
+            libtlfloat.so libtlfloat.so.1 libtlfloat.so.1.15.0; do
+    [ -e "$ROOT/core/native/vendor/sleef/lib/$so" ] && \
+      cp -a "$ROOT/core/native/vendor/sleef/lib/$so" "$OUT/$so" 2>/dev/null || true
+  done
+fi
 
 echo "==> 编译 $CAPI_NAME"
 # 官方 LLVM release tarball 只有 mlir-opt/mlir-translate 与运行库，不含 libMLIRCAPI*.a。

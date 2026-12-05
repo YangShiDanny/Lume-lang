@@ -49,6 +49,16 @@ double lume_math_log_fast(double x);
 void lume_math_sin_batch(const double *src, double *dst, size_t n);
 void lume_math_exp_batch(const double *src, double *dst, size_t n);
 
+/* SLEEF 批量数学（可选扩展面）：8×f64 一次算，缺库时标量回落。 */
+const char *lume_math_backend(void);
+int lume_math_sleef_ready(void);
+int lume_math_sleef_selftest(void);
+void lume_math_sin_batch8(const double *src, double *dst, size_t n);
+void lume_math_cos_batch8(const double *src, double *dst, size_t n);
+void lume_math_exp_batch8(const double *src, double *dst, size_t n);
+void lume_math_log_batch8(const double *src, double *dst, size_t n);
+void lume_math_sqrt_batch8(const double *src, double *dst, size_t n);
+
 void lume_log_set_callback(lume_log_callback cb, void *user_data);
 void lume_log(int32_t level, const char *target, size_t target_len,
               const char *message, size_t message_len);

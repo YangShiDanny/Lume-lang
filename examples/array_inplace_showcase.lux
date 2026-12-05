@@ -1,0 +1,19 @@
+# 数组原地运算验收：array.iadd/imul 复用左 buffer，不新分配 memref
+# 期望 answer() == 198
+#   base = Array[1,2,3]
+#   array.iadd(base, Array[10,20,30]) -> [11,22,33]  sum=66
+#   array.imul(base, Array[2,2,2])    -> [22,44,66]  sum=132
+#   66 + 132 = 198
+
+acc = () -> (total: i64):
+    base = Array[1, 2, 3]
+    array.iadd(base, Array[10, 20, 30])
+    s1 = array.sum(base)
+    array.imul(base, Array[2, 2, 2])
+    s2 = array.sum(base)
+    total = s1 + s2
+    total
+
+answer = () -> (v: i64):
+    v = acc()
+    v

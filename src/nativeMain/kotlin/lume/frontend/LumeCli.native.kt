@@ -35,6 +35,7 @@ fun main(args: Array<String>) {
               -o <file.mlir>   输出生成的 MLIR
               --out <dir>      输出 lowered MLIR / LLVM IR
               --emit-only      只到 MLIR 生成阶段，不调用 MLIR C API
+              --no-bounds-check 关闭数组下标 cf.assert（默认开启，静态可证安全会自动消除）
               --mlir-lib <lib> liblume-mlir-capi 路径
               --runtime-info   打印运行时信息后退出
               --json           与 --runtime-info 配合输出单行 JSON
@@ -60,6 +61,7 @@ fun main(args: Array<String>) {
     val mlirOutput = option("-o")
     val outDir = option("--out")
     val emitOnly = "--emit-only" in args
+    val boundsCheck = "--no-bounds-check" !in args
     val nativeDir = defaultNativeDir()
     val mlirLib = option("--mlir-lib") ?: "$nativeDir/liblume-mlir-capi.so"
 
@@ -69,7 +71,7 @@ fun main(args: Array<String>) {
             val tokens = pipeline.lex(source)
             val module = pipeline.parse(tokens)
             val info = pipeline.analyze(module)
-            val mlir = pipeline.emit(module, info, entry)
+            val mlir = pipeline.emit(module, info, entry, boundsCheck)
             if (mlirOutput != null) NativeFiles.writeText(mlirOutput, mlir) else println(mlir)
             return
         }
@@ -105,6 +107,9 @@ fun main(args: Array<String>) {
                             append("\"stringzilla_caps\":\"0x").append(szCaps.toString(16)).append("\",")
                             append("\"math_sin_0_5\":").append(sin05).append(',')
                             append("\"math_exp_1\":").append(exp1).append(',')
+                            append("\"math_backend\":").append(jsonString(rt.mathBackend())).append(',')
+                            append("\"math_sleef_ready\":").append(rt.mathSleefReady()).append(',')
+                            append("\"math_sleef_selftest\":").append(rt.mathSleefSelftest()).append(',')
                             append("\"str_find\":").append(find).append(',')
                             append("\"str_count\":").append(count).append(',')
                             append("\"str_utf8_count\":").append(utf8).append(',')
@@ -120,6 +125,7 @@ fun main(args: Array<String>) {
                     println("GPU active  : $active")
                     println("math.sin    : $sin05")
                     println("math.exp    : $exp1")
+                    println("math backend: ${rt.mathBackend()} ready=${rt.mathSleefReady()} selftest=${rt.mathSleefSelftest()}")
                     println("stringzilla : $szVersion (caps=0x${szCaps.toString(16)})")
                     println("str.find    : $find  str.count=$count  utf8=$utf8")
                     println("log.dropped : ${rt.droppedLogs()}")
@@ -128,7 +134,7 @@ fun main(args: Array<String>) {
                 return
             }
 
-            val result = pipeline.compile(source, entry, outDir, rt)
+            val result = pipeline.compile(source, entry, outDir, rt, boundsCheck)
             if (mlirOutput != null) NativeFiles.writeText(mlirOutput, result.mlir)
             println("[LumeC] 生命周期完成，GPU=${result.gpuBackend.label}，${Stage.EXECUTE.label} 返回 ${result.value}")
             println(result.value)

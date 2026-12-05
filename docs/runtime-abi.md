@@ -25,6 +25,7 @@ Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生�
 | 错误 | `lume_rt_error` | 见 §5 缓冲区生命周期 |
 | FFI | `lume_ffi_open/sym/bind/call/close` | bind 一次、call 多次；`argc` 上限 8 |
 | 数学 | `lume_math_{sin,cos,tan,exp,log,sqrt,pow}_exact` 及 `_fast` / `_batch` | exact 走系统 libm；fast 走 LLVM 内建，约 1 ULP；batch 为显式 4 路 |
+| 数学（SLEEF 扩展面） | `lume_math_{sin,cos,exp,log,sqrt}_batch8` / `lume_math_backend` / `lume_math_sleef_ready` / `lume_math_sleef_selftest` | 8×f64 批量，AVX-512 优先、AVX2 次之；动态加载 vendor 库，缺库或无 SIMD 时标量回落；旧 runtime 缺符号时宿主按 `none` 处理 |
 | 字符串 | `lume_str_find/rfind/count/equal/compare/starts_with/ends_with/hash/bytesum/utf8_count/lower_ascii/upper_ascii/to_lower/to_upper/len/caps/version` | 长度显式传入，不依赖 NUL；未找到返回 `-1`（i64）；`starts_with/ends_with` 空模式返回 1、超长返回 0 |
 | 日志 | `lume_log_set_callback` / `lume_log` / `lume_log_dropped_count` | 热路径只编码不格式化；回调在后台线程；环满丢事件并计数 |
 | GPU | `lume_gpu_backend_count/kind/name/active_backend/register_kernel/launch_i64` | CUDA → oneAPI → Vulkan 探测；无库回落到 CPU kernel |
@@ -62,6 +63,15 @@ Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生�
   指向的 64 位 device 槽。见 `docs/gpu-codegen-plan.md` 阶段 1。
 - `lume_gpu_selftest()` 无 CUDA / 函数表不全返回 `unsupported(3)`，PTX 链路跑通返回
   `ok(0)`；自检使用固定 PTX（10+20+30+40=100），不触碰用户 kernel 注册表。
+- `lume_math_{sin,cos,exp,log,sqrt}_batch8(src, dst, n)` 签名
+  `void(const double*, double*, size_t)`：`src` / `dst` 至少 `n` 个 double，
+  按 8 元素分块，`n` 非 8 倍数时尾部逐标量处理；使用 SLEEF `u10`（sqrt 为 `u05`）档，
+  与系统 libm 误差在 1e-12 内。
+- `lume_math_backend()` 返回 `"sleef-avx512"` / `"sleef-avx2"` / `"none"`；
+  `lume_math_sleef_selftest()` 返回 `0` 表示 5 个算子自检通过，`2` 表示库未加载，
+  `3` 表示 CPU 无 AVX2/AVX-512。
+- vendor 动态库放在运行时同目录（`libsleef.so.4` + `libtlfloat.so.1`），shim 用
+  `dladdr` 自定位；也可用环境变量 `LUME_SLEEF_LIB` 显式指定 `.so` 路径。
 
 ## 5. `lume_rt_error()` 缓冲区生命周期（重点）
 

@@ -52,6 +52,13 @@ class SemanticAnalyzer {
             "array.mean" to emptySet<String>(),
             "array.vadd" to emptySet<String>(),
             "array.vmul" to emptySet<String>(),
+            "array.iadd" to emptySet<String>(),
+            "array.imul" to emptySet<String>(),
+            "array.sin" to emptySet<String>(),
+            "array.cos" to emptySet<String>(),
+            "array.exp" to emptySet<String>(),
+            "array.log" to emptySet<String>(),
+            "array.sqrt" to emptySet<String>(),
         )
     }
 
@@ -277,6 +284,8 @@ class SemanticAnalyzer {
             val strSpec = StrBuiltins.of(e)
             val reduce = ArrayBuiltins.of(e)
             val vectorOp = ArrayBuiltins.vectorOp(e)
+            val inplaceOp = ArrayBuiltins.inplaceOp(e)
+            val mathOp = ArrayBuiltins.mathOp(e)
             if (strSpec != null) {
                 if (e.args.size != strSpec.arity) {
                     diags.error("str 内建需要 ${strSpec.arity} 个参数，实际 ${e.args.size} 个")
@@ -301,6 +310,28 @@ class SemanticAnalyzer {
                     diags.error("array.$vectorOp 元素类型不一致：$l / $r")
                 }
                 l
+            } else if (inplaceOp != null) {
+                // 原地逐元素运算：两侧必须等长同元素类型的数组，结果仍是数组（复用左 buffer）。
+                if (e.args.size != 2) diags.error("array.$inplaceOp 需要 2 个数组参数，实际 ${e.args.size} 个")
+                val l = e.args.getOrNull(0)?.let { infer(it, env) }
+                val r = e.args.getOrNull(1)?.let { infer(it, env) }
+                if (l?.name != "Array" || r?.name != "Array") {
+                    diags.error("array.$inplaceOp 只接受两个 Array<T>，实际 $l / $r")
+                } else if (l.args.firstOrNull() != r.args.firstOrNull()) {
+                    diags.error("array.$inplaceOp 元素类型不一致：$l / $r")
+                }
+                l
+            } else if (mathOp != null) {
+                // SLEEF 批量数学：只接受单个 Array<f64>，原地写回并返回同一数组。
+                if (e.args.size != 1) diags.error("array.$mathOp 需要 1 个数组参数，实际 ${e.args.size} 个")
+                val argTy = e.args.firstOrNull()?.let { infer(it, env) }
+                val elem = if (argTy?.name == "Array") argTy.args.firstOrNull() else null
+                if (elem == null) {
+                    diags.error("array.$mathOp 只接受 Array<T>，实际 $argTy")
+                } else if (elem.name != "f64") {
+                    diags.error("array.$mathOp 只接受 Array<f64>（SLEEF batch8 为 f64 ABI），实际 $elem")
+                }
+                argTy
             } else {
                 val name = (e.callee as? Ident)?.name
                 if (name == null) {

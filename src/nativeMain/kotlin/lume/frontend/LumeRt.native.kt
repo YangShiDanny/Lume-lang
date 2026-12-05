@@ -193,6 +193,23 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
 
     fun pow(x: Double, y: Double): Double = lume_math_pow_exact(x, y)
 
+    /** "sleef-avx512" / "sleef-avx2" / "none"。 */
+    fun mathBackend(): String = lume_math_backend?.toKString() ?: "none"
+    fun mathSleefReady(): Int = lume_math_sleef_ready()
+    fun mathSleefSelftest(): Int = lume_math_sleef_selftest()
+
+    /** 8×f64 SLEEF 批量运算。 */
+    fun mathBatch(op: String, src: CPointer<DoubleVar>, dst: CPointer<DoubleVar>, n: Long) {
+        when (op) {
+            "sin" -> lume_math_sin_batch8(src, dst, n.toULong())
+            "cos" -> lume_math_cos_batch8(src, dst, n.toULong())
+            "exp" -> lume_math_exp_batch8(src, dst, n.toULong())
+            "log" -> lume_math_log_batch8(src, dst, n.toULong())
+            "sqrt" -> lume_math_sqrt_batch8(src, dst, n.toULong())
+            else -> throw LumeRtException("不支持的 SLEEF batch8 运算: $op")
+        }
+    }
+
     // ------------------------------------------------------------ 日志
 
     fun log(level: Int, target: String, message: String) = memScoped {

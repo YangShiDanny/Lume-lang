@@ -1,0 +1,33 @@
+# 编译期优化验收：常量折叠 + CSE + 循环不变量外提(LICM)
+# 期望 answer() == 216
+#   const_fold = 2 + 3 * 4                     = 14
+#   cse_test   = Σ(i*i + i*i)  i∈0..4          = 28
+#   licm_test  = Σ(i + 6*7)    i∈0..4          = 174
+
+# 常量折叠：emitter 发 arith.muli + arith.addi，canonicalize 折叠成常量 14
+const_fold = () -> (r: i64):
+    2 + 3 * 4
+
+# CSE：i*i 在循环体里算两次，cse pass 应合并成一条 arith.muli
+cse_test = () -> (total: i64):
+    total = 0
+    for i in 0..4:
+        a = i * i
+        b = i * i
+        total = total + a + b
+    total
+
+# LICM：n*7 与循环变量无关，loop-invariant-code-motion 应提到 scf.for 外
+licm_test = (n: i64) -> (total: i64):
+    total = 0
+    for i in 0..4:
+        k = n * 7
+        total = total + i + k
+    total
+
+answer = () -> (v: i64):
+    a = const_fold()
+    b = cse_test()
+    c = licm_test(6)
+    v = a + b + c
+    v

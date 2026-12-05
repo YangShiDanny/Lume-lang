@@ -220,6 +220,16 @@ obj.method(x)
 
 后缀可链式：`a.b(c)[d].e`。
 
+**数组下标边界检查（默认开启）**：`arr[i]` 默认发射 `cf.assert(0 <= i < len)`，越界时
+LLVM IR 里 `puts + abort()`（SIGABRT），不再静默读越界内存。注：`puts` 走全缓冲 stdout，
+`abort()` 不会 flush，故诊断文本可能丢失，但进程一定被拦截。编译期能证明安全时
+**自动消除该检查**（不产生任何运行时开销），两类可证明场景：
+1. 整数字面量下标，且与数组静态长度编译期比较合法（如 `len=3` 时的 `a[2]`）；
+2. 常量边界 `for i in 0..N` 的归纳变量，当 `i` 的范围落在 `[0, len)` 内且变量未被重绑。
+
+CLI 用 `--no-bounds-check` 可全局关闭检查（适合已由调用方保证下标合法的热路径）。
+`examples/bounds_check_showcase.lux` 同时覆盖三类下标，固化进 `verify.sh` 第 20 组断言。
+
 ### 4.6 范围
 
 ```lume
@@ -256,6 +266,8 @@ y = v[0] + array.sum(v)      # 切片结果可继续参与索引、逐元素运�
   `vector.transfer_read` + `arith.*` on `vector<NxT>` + `vector.transfer_write`，由 pipeline 的
   `convert-vector-to-llvm` 生成 LLVM 向量 `load/add/mul`（实测 `<4 x i64>`）；**暴力枚举式的
   逐元素组合直接搭车受益**
+- `array.iadd(a, b)` / `array.imul(a, b)`（原地运算）：等长同类型数组逐元素加/乘，**结果直接写回 `a` 的 buffer，不新分配 memref**。发射 `linalg.generic` 时把 `a` 同时列为 `ins[0]` 与 `outs[0]`，返回的 SSA 就是 `a` 自身（memref 引用语义）。适合 `a = a + b` 这类热路径，避免临时数组与堆分配；语义要求 `a` 之后不再依赖旧值
+- `array.sin(a)` / `array.cos(a)` / `array.exp(a)` / `array.log(a)` / `array.sqrt(a)`（SLEEF 批量数学）：只接受 `Array<f64>`，**原地写回并返回同一数组**（零分配）。emitter 用 `memref.extract_aligned_pointer_as_index` 取连续 buffer 地址，经 `llvm.inttoptr` 转成 `!llvm.ptr` 后调用 `lume_math_*_batch8`；runtime 按 AVX-512 → AVX2 → libm 标量逐级回落。数组长度非 8 倍数时由 runtime 处理尾部
 - 阶段三未采用 MLIR 23 的 `linalg-vectorization` pass：CAPI 未注册该 pass，且
   `transform-interpreter` 的 sequence 残留无法翻译到 LLVM IR；改为 emitter 直发 vector op，
   更可控且不影响阶段一/二的 linalg.generic 路径
@@ -506,7 +518,10 @@ putchar = (c: i64) -> (r: i64)
 ### 10.3 数学、日志与 ABI
 
 - 数学函数优先复用系统 `libm`（exact 档）与 LLVM 内建（fast / 4 路向量 batch 档），
-  Lume 层不做算法重写。
+  Lume 层不做算法重写；此外 runtime 提供 SLEEF 的 8×f64 批量数学档
+  （`lume_math_{sin,cos,exp,log,sqrt}_batch8`，AVX-512/AVX2 真 SIMD，缺库自动回落 libm），
+  已通过 `array.sin/cos/exp/log/sqrt(a)` 内建暴露到语言层（见 4.7 节）。
+  `--runtime-info --json` 里的 `math_backend` 可取 `sleef-avx512` / `sleef-avx2` / `none`。
 - 日志采用 zerolog 风格：热路径只做两次 memcpy + 一次 release store 写入 SPSC 环，
   后台线程格式化后通过 C ABI 回调交给宿主；环满时丢事件并递增 `lume_log_dropped_count()`，生产者绝不阻塞。
 - ABI 版本由 `LUME_RT_ABI_VERSION` / `lume_rt_abi_version()` 校验；JVM 与 Kotlin/Native 启动时都会检查。

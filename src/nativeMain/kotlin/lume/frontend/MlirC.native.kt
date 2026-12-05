@@ -47,6 +47,11 @@ class MlirC(libraryPath: String) : AutoCloseable {
 
     companion object {
         const val LOWER_PIPELINE =
+            // 编译期优化：常量折叠/DCE + CSE + 循环不变量外提（降级前跑，保留结构）。
+            "func.func(canonicalize)," +
+            "func.func(cse)," +
+            "func.func(loop-invariant-code-motion)," +
+            "func.func(affine-loop-invariant-code-motion)," +
             // 融合相邻 linalg 逐元素 op；向量化由 emitter 直接发 vector.* 完成。
             "func.func(linalg-fuse-elementwise-ops)," +
                 // @unroll 生成的 affine.for 先全展开，再降级回 scf；无 affine.for 时这两个 pass 是 no-op。

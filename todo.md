@@ -3,6 +3,14 @@
 > 更新：2026-12-05 · 状态以 `tools/verify.sh` 端到端验证和 `examples/str_showcase.lux` 为准。
 > 图例：✅ 已完成 · 🚧 WIP（已开工，未收尾）· ⬜ 未完成（规划中）
 
+## 性能优化总纲（整理自 2026-12-05 讨论）
+
+两个核心结论先放在这里，后面的优化项都以此为准：
+
+1. **除了暴力枚举剪枝之外，对解释器 / 数值语言收益最高的大多是编译期优化 + 运行时特化，不是单纯的「算法」**。暴力枚举剪枝属于「问题层面」的算法优化，和「让代码本身跑更快」不是一类。
+2. **原生 C 很难稳定超过，但在特定场景可以打平甚至局部更快；通用场景想持续比 C 快非常难**。只要带动态类型 / 自动内存 / 边界检查 / 字节码分发就有固有开销；哪怕上 JIT，保守的类型检查与安全约束也会拖后腿。持平的场景来自：更强的静态分析（自动向量化 / 分块 / 边界检查消除，而手写 C 未必做）、薄封装 + 高度优化的 BLAS/SIMD 后端、追踪 JIT 命中热点消除动态分发。
+> 定位：一轮优化的目标是**缩小差距、接近 C**，不是「加几个 pass 就超过 C」。
+
 ---
 
 ## ✅ 已完成
@@ -59,8 +67,15 @@
 
 ---
 
+- [x] **SLEEF 批量数学接入（runtime 层）**：vendor SLEEF 4.0.0 + 依赖 tlfloat 1.15.0 到 `core/native/vendor/sleef/`（archlinuxcn 清华镜像拉包解包，无 root）；`lume_sleef_shim.c` 用 `dladdr` 自定位 + `dlopen` 动态加载，CPU 特性检测 AVX-512 优先/AVX2 次之，缺库自动回落 libm；`lume_rt.zig` 导出 `lume_math_{sin,cos,exp,log,sqrt}_batch8` + `backend/ready/selftest`；JVM/Native 两侧接线，`--runtime-info --json` 增 `math_backend/math_sleef_ready/math_sleef_selftest`。`tools/verify-sleef.sh` 5 算子 × (8/16/10/3) 元素全匹配 libm，固化进 `verify.sh` 第 18 组。许可证 **BSL-1.0**（非早期误记的 BSD-3），补 `licenses/SLEEF-BSL-1.0.txt` 与 THIRD_PARTY_NOTICES
+- [x] **数组下标边界检查 + 编译期消除**：安全模式下 `arr[i]` 发 `cf.assert(0<=i<len)`（越界 abort 而非静默越界读），编译期可证安全时自动消除；`--no-bounds-check` 全局关闭。`examples/bounds_check_showcase.lux`=110，固化进 `verify.sh` 第 20 组。注意全局数组常量返回类型有既有 bug（`!llvm.ptr` 声明 vs memref 实际），样例用函数内局部数组规避
+- [x] **SLEEF 语言层内建 `array.sin/cos/exp/log/sqrt`**：`ArrayBuiltins.mathOp` 识别单 `Array<f64>` 参数，Semantics 做类型检查并登记 builtin effect；emitter 用 `memref.extract_aligned_pointer_as_index` + `llvm.inttoptr` 把连续 buffer 同时作 src/dst 传给 `lume_math_*_batch8`，原地写回零分配（runtime 自动 AVX-512/AVX2/libm 回落）。`examples/array_math_showcase.lux` 返回 5，固化进 `verify.sh` 第 19 组；`docs/syntax.md` 同步
+
+---
+
 ## 🚧 WIP（已开工，未收尾）
 
+- [ ] **zerolog 日志增强**：当前 SPSC 环 + 后台线程格式化 + Panama upcall 已落地；待补 ① 结构化字段（key/value 二进制 TLV，zerolog 的 `Str()/Int()` 语义）② 采样与级别过滤在生产者侧生效（减少环压力）③ native 侧 cinterop 回调与 JVM 对齐
 - [ ] **循环向量化**：`affine-super-vectorize` 实测对当前标量累加循环无有效产出（reduction 选项语法也受限），暂不硬接；等类 NumPy 的 `linalg.generic` 落地后由 `linalg-vectorization` 自动获得收益，无需为标量循环单独写优化器
 - [ ] **GPU 阶段 2：前端自动 PTX codegen**：阶段 1 的设备链路已通，但前端 emitter 尚未注册 PTX（`lume_gpu_register_kernel_ptx`），所以 v0.1 实际仍走 CPU；路线见 `docs/gpu-codegen-plan.md`（emitter 发 `gpu.module` → `gpu-lower-to-nvvm-pipeline` → LLVM NVPTX emit PTX → 注册）。Level-Zero / Vulkan compute pipeline 属阶段 4
 - [ ] **MLIR CAPI 静态链接**：runtime 已静态链接，但 MLIR 仍是动态库；把 CAPI 静态归档交给 cinterop 后才能得到真正单文件 native 可执行文件
@@ -86,6 +101,41 @@
 - [ ] 完整单文件发布（MLIR CAPI 也静态链接）与稳定发布流程
 - [ ] 正式基准套件与文档站
 
+### 优化路线图（收益 / 工作量排序）
+
+> 分三类：编译期优化 Pass、运行时特化、数组/数值专属。前两类是「让代码本身跑更快」，暴力枚举剪枝等属于问题层面算法优化，不计入本表。
+
+**一、编译期优化 Pass（实现成本中等、收益稳定）**
+- [x] **循环展开 unroll**：`@unroll` 全展开 + 常量边界自动 `affine.for`（≤16），大循环退回 `scf.for`；见已完成区
+- [x] **常量折叠 / 常量传播**：pipeline 接 `func.func(canonicalize)`，`examples/compiler_opt_showcase.lux` 的 `2+3*4` 折叠成 `arith.constant 14`
+- [x] **死代码消除 DCE**：`canonicalize` 顺带把 `cf.br` 不可达分支折叠掉（在 verify.lux 上实测）
+- [x] **公共子表达式消除 CSE**：pipeline 接 `func.func(cse)`，样例里循环体 `i*i` 两处合并成一条 `arith.muli`
+- [x] **循环不变量外提 LICM**：pipeline 接 `loop-invariant-code-motion` + `affine-loop-invariant-code-motion`，样例里 `n*7` 提到 `affine.for` 外。第 16 组断言用 mlir-opt 单独跑四个 pass 验证结构（`emit mul=4 -> CSE mul=1`）
+- [x] **范围分析 / 边界检查消除**：先补安全模式（`arr[i]` 默认发 `cf.assert(0<=i<len)`，降级成 `puts + abort`），再做编译期消除——整数字面量下标与静态长度比较、常量边界 for 的归纳变量范围 `[lo,hi) ⊆ [0,len)` 且 SSA 未被重绑，两类均省略检查。`--no-bounds-check` 可全局关闭。`examples/bounds_check_showcase.lux`=110（safe_const/safe_loop 零检查，unsafe_index 1 检查），固化进 `verify.sh` 第 20 组。嵌套循环用栈式保存/恢复范围
+
+**二、运行时特化（热点代码，收益高、成本更高）**
+- [ ] **单态化 monomorphization**：按实参类型生成特化版本（f64 数组一份、i64 一份），消除动态类型分发；Zig/Rust 思路
+- [ ] **类型特化缓存**：同函数反复传同类型时缓存分派分支；若保留 `def` 动态函数则这是提速关键
+- [ ] **追踪 JIT（Tracing JIT）**：只记录热点路径，把重复循环/数组运算翻译成机器码（Numba/PyPy/LuaJIT 路线）；最高上限、工作量巨大，非必做
+
+**三、数组/数值专属（对 Lume 最值钱）**
+- [x] **SIMD 向量化**：`vector.transfer_read/write` + `arith.addi/muli on vector<NxT>`，阶段三已落地
+- [x] **相邻 linalg 融合**：`linalg-fuse-elementwise-ops` 已接入 pipeline
+- [x] **原地运算 / 避免临时数组分配**：`array.iadd(a, b)` / `array.imul(a, b)` 发射 `linalg.generic` 时把左数组同时作 `ins[0]` 与 `outs[0]`，结果直接写回左 buffer，返回同一 SSA（memref 引用语义），不新分配。`examples/array_inplace_showcase.lux`=198，verify.sh 第 17 组断言（正则检查 ins/outs 同 SSA ≥2）
+- [ ] **内存布局优化**：连续 + 对齐存储，方便预取与缓存命中（`memref` 布局映射 / `align` 属性）
+- [ ] **自动分块 tiling**：大矩阵切成适配 CPU 缓存的小块
+- [ ] **数组运算下沉 Zig 热路径**：利用 Zig 的零开销内存布局 + SIMD + C ABI；配合 SLEEF 批量数学
+
+**四、库层算法能力（不是通用提速，作为标准库）**
+- [ ] memoization（记忆化）、动态规划自动推导、启发式搜索、自动微分
+
+**落地优先级**：
+1. 边界检查消除、常量折叠、循环不变量外提（高收益 / 工作量适中）
+2. 数组内存优化、避免临时分配（贴合类 NumPy 数组）
+3. 单态化 / 类型特化（中高收益 / 复杂度上升）
+4. 循环展开、SIMD 向量化（高收益 / 平台相关；展开已做，SIMD 已做基础版，待接 SLEEF）
+5. Tracing JIT（最高上限 / 工作量巨大）
+
 ---
 
 ## 快速验证
@@ -109,6 +159,12 @@ EXPECTED=100 bash tools/verify.sh examples/array_vector_showcase.lux # 向量化
 EXPECTED=100 bash tools/verify.sh examples/array_for_showcase.lux    # for x in Array<T>
 EXPECTED=4 bash tools/verify.sh examples/str_prefix_showcase.lux     # str.starts_with/ends_with
 bash tools/test-boundaries.sh                         # 四类边界，6/6
+bash tools/verify-sleef.sh                            # SLEEF batch8 后端诊断 + 5 算子数值验证
+EXPECTED=5 bash tools/verify.sh examples/array_math_showcase.lux # array.sin/cos/exp/log/sqrt 语言层内建
+EXPECTED=216 bash tools/verify.sh examples/compiler_opt_showcase.lux # 常量折叠/CSE/LICM
+EXPECTED=198 bash tools/verify.sh examples/array_inplace_showcase.lux # 数组原地运算
+EXPECTED=110 bash tools/verify.sh examples/bounds_check_showcase.lux # 边界检查 + 编译期消除
+bash tools/verify-bounds-runtime.sh                   # 越界 abort 运行时验收（子进程隔离），2/2
 bash tools/verify-gpu-dispatch.sh                     # GPU 阶段 1：PTX 注册/诊断/回落，4/4
 bash tools/bench-stringzilla.sh                       # StringZilla 吞吐基准
 java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \

@@ -120,6 +120,10 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private val strCaps: MethodHandle
     private val strVersion: MethodHandle
     private val mathFn = HashMap<String, MethodHandle>()
+    private val mathBackendHandle: MethodHandle?
+    private val mathSleefReady: MethodHandle?
+    private val mathSleefSelftest: MethodHandle?
+    private val mathBatchFns = HashMap<String, MethodHandle>()
 
     init {
         rtAbiVersion = down("lume_rt_abi_version", INT)
@@ -162,6 +166,13 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
                 else -> down("lume_math_${name}_exact", DOUBLE, DOUBLE)
             }
         }
+        // SLEEF 批量数学为可选扩展面：旧 runtime 缺符号时逐个返回 null，不影响启动。
+        mathBackendHandle = downOptional("lume_math_backend", PTR)
+        mathSleefReady = downOptional("lume_math_sleef_ready", INT)
+        mathSleefSelftest = downOptional("lume_math_sleef_selftest", INT)
+        for (op in listOf("sin", "cos", "exp", "log", "sqrt")) {
+            downOptionalVoid("lume_math_${op}_batch8", PTR, PTR, LONG)?.let { mathBatchFns[op] = it }
+        }
 
         val cbHandle = MethodHandles.lookup().findStatic(
             LumeLogSink::class.java, "onLog",
@@ -187,6 +198,12 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private fun downOptional(name: String, ret: java.lang.foreign.MemoryLayout, vararg args: java.lang.foreign.MemoryLayout): MethodHandle? {
         val addr = lookup.find(name).orElse(null) ?: return null
         return linker.downcallHandle(addr, FunctionDescriptor.of(ret, *args))
+    }
+
+    /** void 返回版 downOptional，用于批量数学这类只写 dst 的 ABI。 */
+    private fun downOptionalVoid(name: String, vararg args: java.lang.foreign.MemoryLayout): MethodHandle? {
+        val addr = lookup.find(name).orElse(null) ?: return null
+        return linker.downcallHandle(addr, FunctionDescriptor.ofVoid(*args))
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -326,6 +343,20 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
 
     fun pow(x: Double, y: Double): Double =
         invoke(mathFn["pow"]!!, x, y) as Double
+
+    /** "sleef-avx512" / "sleef-avx2" / "none"；旧 runtime 无符号时返回 "none"。 */
+    fun mathBackend(): String {
+        val h = mathBackendHandle ?: return "none"
+        return (invoke(h) as MemorySegment).reinterpret(64).getString(0L)
+    }
+    fun mathSleefReady(): Int = mathSleefReady?.let { invoke(it) as Int } ?: 0
+    fun mathSleefSelftest(): Int = mathSleefSelftest?.let { invoke(it) as Int } ?: -1
+
+    /** 8×f64 SLEEF 批量运算；src/dst 必须是至少 n 个 double 的原生内存段。 */
+    fun mathBatch(op: String, src: MemorySegment, dst: MemorySegment, n: Long) {
+        val h = mathBatchFns[op] ?: throw LumeRtException("运行时不支持 SLEEF batch8: $op")
+        invoke(h, src, dst, n)
+    }
 
     // ------------------------------------------------------------ 日志
 
