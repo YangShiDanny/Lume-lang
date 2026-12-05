@@ -59,10 +59,27 @@ void lume_math_exp_batch8(const double *src, double *dst, size_t n);
 void lume_math_log_batch8(const double *src, double *dst, size_t n);
 void lume_math_sqrt_batch8(const double *src, double *dst, size_t n);
 
+/* 数组热路径（Zig SIMD）：4 路 i64 点积，a/b 各至少 n 个元素。 */
+int64_t lume_array_dot_i64(const int64_t *a, const int64_t *b, size_t n);
+int32_t lume_array_dot_selftest(void);
+
 void lume_log_set_callback(lume_log_callback cb, void *user_data);
+
+/* 结构化日志（扩展面）：fields 为 TLV 字节序列，见 docs/runtime-abi.md。 */
+typedef void (*lume_log_callback_ex)(
+    int32_t level, const char *target, size_t target_len,
+    const char *message, size_t message_len,
+    const uint8_t *fields, size_t fields_len, void *user_data);
+void lume_log_set_callback_ex(lume_log_callback_ex cb, void *user_data);
 void lume_log(int32_t level, const char *target, size_t target_len,
               const char *message, size_t message_len);
+void lume_log_structured(int32_t level, const char *target, size_t target_len,
+                         const char *message, size_t message_len,
+                         const uint8_t *fields, size_t fields_len);
 uint64_t lume_log_dropped_count(void);
+uint64_t lume_log_filtered_count(void);
+void lume_log_set_level(int32_t level);
+void lume_log_set_sampling(uint32_t interval);
 
 int64_t lume_str_find(const char *hay, size_t hay_len, const char *needle, size_t needle_len);
 int64_t lume_str_rfind(const char *hay, size_t hay_len, const char *needle, size_t needle_len);

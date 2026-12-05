@@ -54,6 +54,7 @@ class SemanticAnalyzer {
             "array.vmul" to emptySet<String>(),
             "array.iadd" to emptySet<String>(),
             "array.imul" to emptySet<String>(),
+            "array.dot" to emptySet<String>(),
             "array.sin" to emptySet<String>(),
             "array.cos" to emptySet<String>(),
             "array.exp" to emptySet<String>(),
@@ -286,6 +287,7 @@ class SemanticAnalyzer {
             val vectorOp = ArrayBuiltins.vectorOp(e)
             val inplaceOp = ArrayBuiltins.inplaceOp(e)
             val mathOp = ArrayBuiltins.mathOp(e)
+            val isDot = ArrayBuiltins.dotOp(e)
             if (strSpec != null) {
                 if (e.args.size != strSpec.arity) {
                     diags.error("str 内建需要 ${strSpec.arity} 个参数，实际 ${e.args.size} 个")
@@ -321,6 +323,17 @@ class SemanticAnalyzer {
                     diags.error("array.$inplaceOp 元素类型不一致：$l / $r")
                 }
                 l
+            } else if (isDot) {
+                // Zig SIMD 点积：两个 Array<i64> 返回 i64；静态长度由 emitter 检查。
+                if (e.args.size != 2) diags.error("array.dot 需要 2 个数组参数，实际 ${e.args.size} 个")
+                val l = e.args.getOrNull(0)?.let { infer(it, env) }
+                val r = e.args.getOrNull(1)?.let { infer(it, env) }
+                if (l?.name != "Array" || r?.name != "Array") {
+                    diags.error("array.dot 只接受两个 Array<T>，实际 $l / $r")
+                } else if (l.args.firstOrNull() != TypeRef("i64") || r.args.firstOrNull() != TypeRef("i64")) {
+                    diags.error("array.dot 只接受 Array<i64>（Zig batch4 为 i64 ABI），实际 $l / $r")
+                }
+                I64
             } else if (mathOp != null) {
                 // SLEEF 批量数学：只接受单个 Array<f64>，原地写回并返回同一数组。
                 if (e.args.size != 1) diags.error("array.$mathOp 需要 1 个数组参数，实际 ${e.args.size} 个")

@@ -46,10 +46,18 @@ done
 ensure_ubuntu_dep() {
     name="$1"; url="$2"; pattern="$3"
     [ -s "$BASE/$name.deb" ] || curl -fLs --retry 3 -o "$BASE/$name.deb" "$url"
-    mkdir -p "$BASE/extract-$name"
+    mkdir -p "$BASE/extract-$name" "$BASE/mlir-deps"
     ( cd "$BASE/extract-$name" && ar x "../$name.deb" && bsdtar -xf data.tar.zst -C ../mlir-root 2>/dev/null ) || true
     for f in $(find "$BASE/mlir-root/usr/lib" -name "$pattern" 2>/dev/null); do
-        ln -sf "$f" "$LIBDIR/$(basename "$f")"
+        # LIBDIR 本身也在 mlir-root/usr/lib 下，跳过已有链接，否则会 ln 出指向自己的环。
+        case "$f" in "$LIBDIR"/*) continue;; esac
+        # 兼容库以真实文件复制到 mlir-deps，由 tools/verify.sh 加进 LD_LIBRARY_PATH。
+        # 早期版本在 LIBDIR 内建 symlink，一旦自环就再也无法 unlink（部分沙箱禁止替换）。
+        cp -fL "$f" "$BASE/mlir-deps/$(basename "$f")" 2>/dev/null || true
+        dest="$LIBDIR/$(basename "$f")"
+        # 已存在就不再覆盖：自环符号链接在部分沙箱里无法 unlink/replace。
+        if [ -e "$dest" ] || [ -L "$dest" ]; then continue; fi
+        ln -sfn "$f" "$dest"
     done
 }
 ensure_ubuntu_dep libedit2 \

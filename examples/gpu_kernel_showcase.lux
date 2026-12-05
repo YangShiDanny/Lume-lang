@@ -1,0 +1,9 @@
+# GPU stage 2: @gpu.kernel offline PTX codegen showcase.
+# Device kernel sums 4 scalars into out; CPU fallback still yields 42 without a GPU.
+@gpu.kernel
+sum4 = (a: i64, b: i64, c: i64, d: i64) -> (r: i64) !gpu:
+    a + b + c + d
+
+answer = () -> (r: i64) !gpu:
+    r = gpu sum4(10, 20, 5, 7)
+    r

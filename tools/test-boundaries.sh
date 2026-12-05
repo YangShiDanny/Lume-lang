@@ -11,6 +11,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BASE="${LUME_BASE:-$HOME/WorkBuddy/tmp/LumeLang}"
 JAR="${LUME_JAR:-$BASE/lumec.jar}"
 CAPI="${LUME_CAPI:-$BASE/lume-native/liblume-mlir-capi.so}"
+# 兼容库以真实文件放在 mlir-deps，优先于 MLIR 库目录里可能失效的 symlink。
+for d in "$BASE/mlir-root/usr/lib/llvm-23/lib" "$BASE/mlir-deps"; do
+    [ -d "$d" ] || continue
+    export LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+done
 JVM=(java --enable-native-access=ALL-UNNAMED -Xmx512m -cp "$JAR" lume.frontend.LumeCliKt)
 PASS=0; FAIL=0
 

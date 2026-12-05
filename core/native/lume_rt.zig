@@ -42,6 +42,19 @@ pub const LogCallback = *const fn (
     user_data: ?*anyopaque,
 ) callconv(.c) void;
 
+/// 结构化日志回调：额外带一段 TLV 字段序列（见 docs/runtime-abi.md §扩展面）。
+/// 旧 LogCallback 仍然有效；两者同时注册时优先用这个扩展版本。
+pub const LogCallbackEx = *const fn (
+    level: c_int,
+    target: [*]const u8,
+    target_len: usize,
+    message: [*]const u8,
+    message_len: usize,
+    fields: [*]const u8,
+    fields_len: usize,
+    user_data: ?*anyopaque,
+) callconv(.c) void;
+
 pub const KernelFn = *const fn (i64, i64, i64, i64) callconv(.c) i64;
 
 // ---------------------------------------------------------------- libffi（不依赖头文件，手工声明 ABI）
@@ -603,8 +616,10 @@ const LogEvent = struct {
     level: LogLevel,
     target_len: usize,
     msg_len: usize,
+    fields_len: usize,
     target: [48]u8,
     msg: [256]u8,
+    fields: [128]u8,
 };
 
 const ring_capacity = 1024;
@@ -612,10 +627,16 @@ var log_ring: [ring_capacity]LogEvent = undefined;
 var log_head = std.atomic.Value(usize).init(0);
 var log_tail = std.atomic.Value(usize).init(0);
 var log_cb: ?LogCallback = null;
+var log_cb_ex: ?LogCallbackEx = null;
 var log_user: ?*anyopaque = null;
 var log_thread: ?std.Thread = null;
 var log_stop = std.atomic.Value(bool).init(false);
 var log_dropped = std.atomic.Value(u64).init(0);
+/// 生产者侧过滤统计：级别不够或采样未命中的事件数，与环满丢事件分开计数。
+var log_filtered = std.atomic.Value(u64).init(0);
+var log_min_level = std.atomic.Value(u32).init(0);
+var log_sampling = std.atomic.Value(u32).init(1);
+var log_seq = std.atomic.Value(u64).init(0);
 
 const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
 extern "c" fn nanosleep(req: *const Timespec, rem: ?*Timespec) c_int;
@@ -636,10 +657,50 @@ fn logStop() void {
 
 export fn lume_log_set_callback(cb: ?LogCallback, user_data: ?*anyopaque) void {
     log_cb = cb;
+    log_cb_ex = null;
     log_user = user_data;
 }
 
-fn emitEvent(level: LogLevel, target: []const u8, msg: []const u8) void {
+/// 结构化日志回调（扩展面）。注册后优先于旧回调；传 null 恢复旧回调。
+export fn lume_log_set_callback_ex(cb: ?LogCallbackEx, user_data: ?*anyopaque) void {
+    log_cb_ex = cb;
+    if (cb != null) log_cb = null;
+    log_user = user_data;
+}
+
+/// 生产者侧级别过滤：0=TRACE .. 4=ERROR，超出范围钳制。
+export fn lume_log_set_level(level: c_int) void {
+    const v: u32 = if (level < 0) 0 else if (level > 4) 4 else @intCast(level);
+    log_min_level.store(v, .monotonic);
+}
+
+/// 采样间隔：每 interval 条候选事件保留 1 条；<=1 表示全采。
+export fn lume_log_set_sampling(interval: u32) void {
+    log_sampling.store(if (interval == 0) 1 else interval, .monotonic);
+}
+
+export fn lume_log_filtered_count() u64 {
+    return log_filtered.load(.monotonic);
+}
+
+/// 在生产者侧完成级别与采样判断，避免无谓事件占用 SPSC 环。
+/// 采样计数只在通过级别判断后递增，保证 interval 语义与总日志量无关。
+fn logAccepted(level: LogLevel) bool {
+    if (@intFromEnum(level) < log_min_level.load(.monotonic)) {
+        _ = log_filtered.fetchAdd(1, .monotonic);
+        return false;
+    }
+    const interval = log_sampling.load(.monotonic);
+    if (interval <= 1) return true;
+    const seq = log_seq.fetchAdd(1, .monotonic);
+    if (seq % interval != 0) {
+        _ = log_filtered.fetchAdd(1, .monotonic);
+        return false;
+    }
+    return true;
+}
+
+fn emitEventFields(level: LogLevel, target: []const u8, msg: []const u8, fields: []const u8) void {
     const h = log_head.load(.monotonic);
     if (h -% log_tail.load(.acquire) >= ring_capacity) {
         // 明确语义：环满时丢事件并计数，绝不阻塞生产者。
@@ -650,33 +711,112 @@ fn emitEvent(level: LogLevel, target: []const u8, msg: []const u8) void {
     ev.level = level;
     ev.target_len = @min(target.len, ev.target.len);
     ev.msg_len = @min(msg.len, ev.msg.len);
+    ev.fields_len = @min(fields.len, ev.fields.len);
     @memcpy(ev.target[0..ev.target_len], target[0..ev.target_len]);
     @memcpy(ev.msg[0..ev.msg_len], msg[0..ev.msg_len]);
+    @memcpy(ev.fields[0..ev.fields_len], fields[0..ev.fields_len]);
     log_head.store(h +% 1, .release);
 }
 
-/// 热路径只做两次 memcpy + 一次 release store，无格式化、无分配、无锁。
+/// 内部调用的无字段版本（GPU probe 等）。
+fn emitEvent(level: LogLevel, target: []const u8, msg: []const u8) void {
+    emitEventFields(level, target, msg, &.{});
+}
+
+/// 热路径只做 memcpy + 一次 release store，无格式化、无分配、无锁。
 export fn lume_log(level: LogLevel, target: [*]const u8, target_len: usize, msg: [*]const u8, msg_len: usize) void {
+    if (!logAccepted(level)) return;
     emitEvent(level, target[0..target_len], msg[0..msg_len]);
+}
+
+/// 结构化日志：fields 是 TLV 字节序列，格式见 docs/runtime-abi.md。
+/// 宿主可用 LogFields（JVM）/ LogFields（native）构造；这里只做一次 memcpy。
+export fn lume_log_structured(
+    level: LogLevel,
+    target: [*]const u8, target_len: usize,
+    msg: [*]const u8, msg_len: usize,
+    fields: [*]const u8, fields_len: usize,
+) void {
+    if (!logAccepted(level)) return;
+    emitEventFields(level, target[0..target_len], msg[0..msg_len], fields[0..fields_len]);
 }
 
 export fn lume_log_dropped_count() u64 {
     return log_dropped.load(.monotonic);
 }
 
+fn readLe64(bytes: []const u8) u64 {
+    var v: u64 = 0;
+    for (0..8) |j| v |= @as(u64, bytes[j]) << @intCast(8 * j);
+    return v;
+}
+
+/// 默认输出把 TLV 解析成 ` key=value` 追加在消息后；解析出错就停在出错处。
+fn appendFields(buf: []u8, n: usize, fields: []const u8) usize {
+    var used = n;
+    var i: usize = 0;
+    while (i < fields.len) {
+        if (i + 2 > fields.len) break;
+        const typ = fields[i];
+        const key_len = fields[i + 1];
+        i += 2;
+        if (key_len == 0 or i + key_len > fields.len) break;
+        const key = fields[i .. i + key_len];
+        i += key_len;
+        var piece: []const u8 = undefined;
+        switch (typ) {
+            0 => { // str: u16 LE 长度 + 字节
+                if (i + 2 > fields.len) break;
+                const val_len = @as(usize, fields[i]) | (@as(usize, fields[i + 1]) << 8);
+                i += 2;
+                if (i + val_len > fields.len) break;
+                piece = std.fmt.bufPrint(buf[used..], " {s}={s}", .{ key, fields[i .. i + val_len] }) catch break;
+                i += val_len;
+            },
+            1 => { // i64: 8 字节 LE
+                if (i + 8 > fields.len) break;
+                const v: i64 = @bitCast(readLe64(fields[i .. i + 8]));
+                i += 8;
+                piece = std.fmt.bufPrint(buf[used..], " {s}={d}", .{ key, v }) catch break;
+            },
+            2 => { // f64: 8 字节 LE 位模式
+                if (i + 8 > fields.len) break;
+                const v: f64 = @bitCast(readLe64(fields[i .. i + 8]));
+                i += 8;
+                piece = std.fmt.bufPrint(buf[used..], " {s}={d}", .{ key, v }) catch break;
+            },
+            3 => { // bool: 1 字节
+                if (i + 1 > fields.len) break;
+                const v = fields[i] != 0;
+                i += 1;
+                piece = std.fmt.bufPrint(buf[used..], " {s}={s}", .{ key, if (v) "true" else "false" }) catch break;
+            },
+            else => break,
+        }
+        used += piece.len;
+    }
+    return used;
+}
+
 fn logConsumerDrain() void {
     while (log_tail.load(.monotonic) != log_head.load(.acquire)) {
         const t = log_tail.load(.monotonic);
         const ev = &log_ring[t % ring_capacity];
-        if (log_cb) |cb| {
+        if (log_cb_ex) |cb| {
+            cb(@intFromEnum(ev.level), &ev.target, ev.target_len, &ev.msg, ev.msg_len,
+                &ev.fields, ev.fields_len, log_user);
+        } else if (log_cb) |cb| {
             cb(@intFromEnum(ev.level), &ev.target, ev.target_len, &ev.msg, ev.msg_len, log_user);
         } else {
+            var line: [1024]u8 = undefined;
             const names = [_][]const u8{ "TRACE", "DEBUG", "INFO", "WARN", "ERROR" };
-            std.debug.print("[{s}] {s}: {s}\n", .{
+            const head = std.fmt.bufPrint(&line, "[{s}] {s}: {s}", .{
                 names[@intCast(@intFromEnum(ev.level))],
                 ev.target[0..ev.target_len],
                 ev.msg[0..ev.msg_len],
-            });
+            }) catch "";
+            const used = appendFields(&line, head.len, ev.fields[0..ev.fields_len]);
+            std.debug.print("{s}\n", .{line[0..used]});
         }
         log_tail.store(t +% 1, .release);
     }

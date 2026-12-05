@@ -29,7 +29,12 @@ enum class GpuBackend(val label: String, val code: Int) {
 }
 
 /** 日志事件（已从后台线程完成格式化回调）。 */
-data class LogEvent(val level: Int, val target: String, val message: String)
+data class LogEvent(
+    val level: Int,
+    val target: String,
+    val message: String,
+    val fields: Map<String, LogFields.Value> = emptyMap(),
+)
 
 /** 一层薄封装的 FFI 值，bits 对 f64 是 doubleToRawLongBits，对 ptr 是地址。 */
 data class RtValue(val kind: Int, val bits: Long) {
@@ -52,6 +57,24 @@ object LumeLogSink {
         val m = String(message.reinterpret(messageLen).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8)
         val event = LogEvent(level, t, m)
         handler?.invoke(event) ?: System.err.println("[${levelName(level)}] $t: $m")
+    }
+
+    /** 结构化日志回调：解析 TLV 字段后填充 LogEvent.fields。 */
+    @JvmStatic
+    fun onLogEx(level: Int, target: MemorySegment, targetLen: Long,
+                message: MemorySegment, messageLen: Long,
+                fields: MemorySegment, fieldsLen: Long, userData: MemorySegment) {
+        val t = String(target.reinterpret(targetLen).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8)
+        val m = String(message.reinterpret(messageLen).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8)
+        val parsed = if (fieldsLen == 0L || fields == MemorySegment.NULL) {
+            emptyMap()
+        } else {
+            LogFields.parse(fields.reinterpret(fieldsLen).toArray(ValueLayout.JAVA_BYTE))
+        }
+        val event = LogEvent(level, t, m, parsed)
+        handler?.invoke(event) ?: System.err.println(
+            "[${levelName(level)}] $t: $m" + parsed.entries.joinToString("") { " ${it.key}=${it.value}" }
+        )
     }
 
     private fun levelName(level: Int) = when (level) {
@@ -84,6 +107,7 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private val linker: Linker = Linker.nativeLinker()
     private val lookup: SymbolLookup = SymbolLookup.libraryLookup(libraryPath, arena)
     private val logStub: MemorySegment
+    private val logStubEx: MemorySegment?
 
     private val rtAbiVersion: MethodHandle
     private val rtInit: MethodHandle
@@ -95,8 +119,13 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private val ffiCall: MethodHandle
     private val ffiClose: MethodHandle
     private val logSet: MethodHandle
+    private val logSetEx: MethodHandle?
     private val logEmit: MethodHandle
+    private val logStructured: MethodHandle?
     private val logDropped: MethodHandle
+    private val logFiltered: MethodHandle?
+    private val logSetLevel: MethodHandle?
+    private val logSetSampling: MethodHandle?
     private val gpuCount: MethodHandle
     private val gpuKind: MethodHandle
     private val gpuName: MethodHandle
@@ -124,6 +153,9 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private val mathSleefReady: MethodHandle?
     private val mathSleefSelftest: MethodHandle?
     private val mathBatchFns = HashMap<String, MethodHandle>()
+    // 数组热路径（Zig SIMD）为可选扩展面：旧 runtime 缺符号时不阻塞启动。
+    private val arrayDot: MethodHandle?
+    private val arrayDotSelftest: MethodHandle?
 
     init {
         rtAbiVersion = down("lume_rt_abi_version", INT)
@@ -136,8 +168,13 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         ffiCall = down("lume_ffi_call", INT, PTR, PTR, PTR)
         ffiClose = down("lume_ffi_close", null, PTR)
         logSet = down("lume_log_set_callback", null, PTR, PTR)
+        logSetEx = downOptionalVoid("lume_log_set_callback_ex", PTR, PTR)
         logEmit = down("lume_log", null, INT, PTR, LONG, PTR, LONG)
+        logStructured = downOptionalVoid("lume_log_structured", INT, PTR, LONG, PTR, LONG, PTR, LONG)
         logDropped = down("lume_log_dropped_count", LONG)
+        logFiltered = downOptional("lume_log_filtered_count", LONG)
+        logSetLevel = downOptionalVoid("lume_log_set_level", INT)
+        logSetSampling = downOptionalVoid("lume_log_set_sampling", INT)
         gpuCount = down("lume_gpu_backend_count", INT)
         gpuKind = down("lume_gpu_backend_kind", INT, INT)
         gpuName = down("lume_gpu_backend_name", PTR, INT)
@@ -173,6 +210,8 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         for (op in listOf("sin", "cos", "exp", "log", "sqrt")) {
             downOptionalVoid("lume_math_${op}_batch8", PTR, PTR, LONG)?.let { mathBatchFns[op] = it }
         }
+        arrayDot = downOptional("lume_array_dot_i64", LONG, PTR, PTR, LONG)
+        arrayDotSelftest = downOptional("lume_array_dot_selftest", INT)
 
         val cbHandle = MethodHandles.lookup().findStatic(
             LumeLogSink::class.java, "onLog",
@@ -186,6 +225,23 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
             FunctionDescriptor.ofVoid(INT, PTR, LONG, PTR, LONG, PTR),
             arena
         )
+        val cbExHandle = MethodHandles.lookup().findStatic(
+            LumeLogSink::class.java, "onLogEx",
+            MethodType.methodType(
+                Void.TYPE, Int::class.javaPrimitiveType,
+                MemorySegment::class.java, Long::class.javaPrimitiveType,
+                MemorySegment::class.java, Long::class.javaPrimitiveType,
+                MemorySegment::class.java, Long::class.javaPrimitiveType,
+                MemorySegment::class.java
+            )
+        )
+        logStubEx = if (logSetEx != null) {
+            linker.upcallStub(
+                cbExHandle,
+                FunctionDescriptor.ofVoid(INT, PTR, LONG, PTR, LONG, PTR, LONG, PTR),
+                arena
+            )
+        } else null
     }
 
     private fun down(name: String, ret: java.lang.foreign.MemoryLayout?, vararg args: java.lang.foreign.MemoryLayout): MethodHandle {
@@ -239,7 +295,12 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         abiVersion = abi
         val rc = invoke(rtInit) as Int
         if (rc != 0) throw LumeRtException("lume_rt_init 返回 $rc")
-        invoke(logSet, logStub, MemorySegment.NULL)
+        val ex = logSetEx
+        if (ex != null && logStubEx != null) {
+            invoke(ex, logStubEx, MemorySegment.NULL)
+        } else {
+            invoke(logSet, logStub, MemorySegment.NULL)
+        }
     }
 
     fun lastError(): String =
@@ -358,6 +419,15 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         invoke(h, src, dst, n)
     }
 
+    /** 一维 i64 数组点积（Zig 4 路 SIMD）；两个内存段都必须至少含 n 个元素。 */
+    fun dot(a: MemorySegment, b: MemorySegment, n: Long): Long {
+        val h = arrayDot ?: throw LumeRtException("运行时不支持 lume_array_dot_i64")
+        return invoke(h, a, b, n) as Long
+    }
+
+    /** 0 = SIMD 点积数值正确, 1 = 不符；-1 = 旧 runtime 无符号。 */
+    fun dotSelftest(): Int = arrayDotSelftest?.let { invoke(it) as Int } ?: -1
+
     // ------------------------------------------------------------ 日志
 
     fun log(level: Int, target: String, message: String) {
@@ -367,7 +437,33 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
             m, message.toByteArray(StandardCharsets.UTF_8).size.toLong())
     }
 
+    /** 结构化日志：字段由 LogFields 编码成 TLV，在回调线程解析。 */
+    fun log(level: Int, target: String, message: String, fields: LogFields) {
+        val h = logStructured ?: throw LumeRtException("运行时不支持 lume_log_structured")
+        val t = cstr(target)
+        val m = cstr(message)
+        val f = arena.allocate(fields.toByteArray().size.toLong().coerceAtLeast(1L))
+        val bytes = fields.toByteArray()
+        f.copyFrom(MemorySegment.ofArray(bytes))
+        invoke(h, level, t, target.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+            m, message.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+            f, bytes.size.toLong())
+    }
+
     fun droppedLogs(): Long = invoke(logDropped) as Long
+
+    /** 生产者侧被级别/采样过滤掉的事件数（与环满丢弃分开统计）。 */
+    fun filteredLogs(): Long = logFiltered?.let { invoke(it) as Long } ?: -1
+
+    /** 0=TRACE .. 4=ERROR；低于该级别的事件在生产者侧直接丢弃。 */
+    fun setLogLevel(level: Int) {
+        logSetLevel?.let { invoke(it, level) }
+    }
+
+    /** 每 interval 条候选事件保留 1 条；<=1 全采。 */
+    fun setLogSampling(interval: Int) {
+        logSetSampling?.let { invoke(it, interval) }
+    }
 
     // ------------------------------------------------------------ GPU
 

@@ -92,12 +92,30 @@ double lume_math_log_fast(double x);
 void lume_math_sin_batch(const double* src, double* dst, size_t n);
 void lume_math_exp_batch(const double* src, double* dst, size_t n);
 
+/* 数组热路径：4 路 i64 SIMD 点积（a/b 各至少 n 个元素），0 = selftest 通过 */
+int64_t lume_array_dot_i64(const int64_t* a, const int64_t* b, size_t n);
+int lume_array_dot_selftest(void);
+
 /* 日志：热路径只编码，不格式化；回调发生在后台线程 */
 void lume_log_set_callback(lume_log_callback cb, void* user_data);
 void lume_log(lume_log_level level, const char* target, size_t target_len,
               const char* message, size_t message_len);
 /* SPSC 环满时热路径丢事件并计数；语义是"绝不阻塞生产者"。 */
 uint64_t lume_log_dropped_count(void);
+
+/* 结构化日志（扩展面）：fields 为 TLV 字节序列，格式见 docs/runtime-abi.md。 */
+typedef void (*lume_log_callback_ex)(
+    int32_t level, const char* target, size_t target_len,
+    const char* message, size_t message_len,
+    const uint8_t* fields, size_t fields_len, void* user_data);
+void lume_log_set_callback_ex(lume_log_callback_ex cb, void* user_data);
+void lume_log_structured(int32_t level, const char* target, size_t target_len,
+                         const char* message, size_t message_len,
+                         const uint8_t* fields, size_t fields_len);
+/* 生产者侧级别/采样过滤与环满丢弃分开计数。 */
+uint64_t lume_log_filtered_count(void);
+void lume_log_set_level(int32_t level);
+void lume_log_set_sampling(uint32_t interval);
 
 /* 字符串：字符操作走 StringZilla，长度显式、不拷贝；未找到返回 -1（i64） */
 int64_t lume_str_find(const char* hay, size_t hay_len, const char* needle, size_t needle_len);

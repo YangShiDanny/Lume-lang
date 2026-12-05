@@ -1,6 +1,6 @@
 # GPU 设备端执行：现状、症结与落地方案
 
-> 2026-12-05 · 状态：**阶段 1 已完成**（真 dispatch 骨架 + CUDA PTX 链路打通），阶段 2–4 规划中
+> 2026-12-05 · 状态：**阶段 1 / 2 已完成**（阶段 1 真 dispatch 骨架；阶段 2 `@gpu.kernel` 离线 PTX codegen），阶段 3–4 规划中
 > 本文回答一个问题：`!gpu` / `gpu kernel(args)` 什么时候能真的在 GPU 上跑。
 
 ---
@@ -13,8 +13,9 @@
 | 发现层 | ✅ 真实现 | `lume_rt.zig:probeBackend()` 用 `std.DynLib.open` 打开 `libcuda.so.1` / `libze_loader.so.1` / `libvulkan.so.1`，并实调 `cuInit(0)` / `zeInit(0)` / `vkEnumerateInstanceVersion` |
 | 调度层 | ✅ 阶段 1 已实现 | `lume_gpu_launch_i64()` 按 PTX 注册表 + CUDA 函数表真分发；无 PTX / launch 失败 / 非 CUDA 后端一律 CPU 回落 |
 | 设备执行 | 🚧 阶段 1 打通 | 固定 PTX 模板走 `cuModuleLoadData`（驱动 JIT，无需 ptxas）→ `cuModuleGetFunction` → `cuMemAlloc` → `cuLaunchKernel` → `cuMemcpyDtoH`；由 `lume_gpu_selftest()` 自检 |
+| 设备 codegen | ✅ 阶段 2 打通 | `@gpu.kernel` → 独立 `gpu.module` → MLIR 工具链 → PTX 文本；`--dump-gpu-module` / `--dump-ptx` 可离线验收，不需要 GPU |
 
-**阶段 1 后的准确语义**：`!gpu` 在注册了 PTX 且 CUDA 函数表完整时**真正在 GPU 上执行**；否则（含 v0.1 前端尚未注册 PTX 的现状、Vulkan/oneAPI 后端）安全回落 CPU。前端自动 PTX codegen 属阶段 2。
+**阶段 2 后的准确语义**：`!gpu` 在注册了 PTX 且 CUDA 函数表完整时**真正在 GPU 上执行**；前端已能自动产出 PTX，但阶段 2 设备 kernel 签名（9 参数 memref 描述符）与阶段 1 launch ABI（5 参数）不一致，故 v0.1 默认仍走 CPU 回落，PTX 自动注册推到阶段 3（ABI v2）。Vulkan/oneAPI 属阶段 4。
 
 ---
 
@@ -77,22 +78,17 @@ kernel 把 64 位结果写入 `p_out` 指向的 device 槽。阶段 3 会扩展�
 
 验收：`bash tools/verify-gpu-dispatch.sh` 4/4 通过（PTX 注册/覆盖/计数、CUDA 函数表诊断、selftest=3 无 CUDA、CPU 回落 42）；`bash tools/verify.sh` 15 组断言全绿无回归。有 CUDA 的机器上 `lume_gpu_selftest()` 应返回 0（PTX 链路真实跑通）。**CI 只验证回落与诊断路径**。
 
-### 阶段 2：离线 PTX codegen（通用化，最大工作量）
+### 阶段 2：离线 PTX codegen ✅ 已完成（2026-12-05）
 
-目标：从 `@gpu.kernel` 的函数体自动产出 PTX，而不是固定模板。
+目标：从 `@gpu.kernel` 的函数体自动产出 PTX，而不是固定模板。**已落地，且与原方案的差异见下**。
 
-1. Emitter 对 `@gpu.kernel` 额外发一个 `gpu.module { gpu.func @name(... ) attributes {gpu.kernel} }`，函数体用 `gpu.thread_id` 表达索引（当前 kernel 只有标量参数，先不加 buffer）。
-2. Pipeline 加 `gpu-lower-to-nvvm-pipeline` + `convert-nvvm-to-llvm`，得到设备侧 LLVM IR 字符串。
-3. 新增一个 C++ shim 函数（编进 `liblume-mlir-capi.so`）：
-   ```cpp
-   // LLVMParseIRInContext -> LLVMCreateTargetMachine(NVPTX) ->
-   // LLVMTargetMachineEmitToMemoryBuffer(PTX) -> 返回 PTX 字符串
-   int lume_emit_ptx(const char *llvm_ir, char **out_ptx);
-   ```
-4. Kotlin/Panama 侧绑定 `lume_emit_ptx`，把产出的 PTX 字符串作为全局常量嵌入模块，调用 runtime 的 `lume_gpu_register_kernel_ptx(name, ptx)`。
-5. Runtime dispatch 从注册表取 PTX 交给 `cuModuleLoadData`。
+1. ✅ Emitter 对 `@gpu.kernel` 额外发一个**独立** `gpu.module @lume_gpu_kernels { gpu.func @lume_kernel(%out: memref<1xi64>, %p0..%p3: i64) kernel { ... } }`。当前只支持 i64 参数/返回、最多 4 个标量（与阶段 1 ABI 对齐）；`gpu.thread_id` 与 `Ptr/Array` buffer 属阶段 3。
+2. ✅ 降级链路用本地 MLIR 23 工具链（不引入 C++ shim）：`mlir-opt --convert-gpu-to-nvvm` → `mlir-opt --convert-nvvm-to-llvm --convert-arith-to-llvm --reconcile-unrealized-casts` → **拆掉 `gpu.module` 包裹**（否则 `mlir-translate` 跳过嵌套函数只产空 IR）→ `mlir-translate --mlir-to-llvmir` → `llc -mtriple=nvptx64-nvidia-cuda -filetype=asm` → PTX 文本。
+3. ✅ 实现在 `src/jvmMain/kotlin/lume/frontend/GpuPtx.kt`；CLI 新增 `--dump-gpu-module <file>`（导出独立 MLIR，JVM/native 都有）与 `--dump-ptx <dir>`（JVM，调上述工具链）。工具路径 `LUME_MLIR_BIN` 可覆盖，默认 `~/WorkBuddy/tmp/LumeLang/LLVM-23.1.5-Linux-X64/bin`。
+4. ⏸ 原计划「把 PTX 通过 `lume_emit_ptx` C++ shim 嵌进模块并自动注册到 runtime」**未做**：本地 CAPI 库由 apt 包提供、无源码侧 shim 可挂；且阶段 2 设备 kernel 签名是 9 个参数（memref 描述符展开），与阶段 1 runtime 的 5 参数 launch ABI 不一致，强行注册会错位。PTX 自动注册与 launch 参数打包统一放到阶段 3（ABI v2）。
+5. ⏸ `gpu.thread_id` 表达索引同样推到阶段 3，当前 kernel 用 4 个标量参数直接算。
 
-验收：无 GPU 也能离线验证——`--emit-only` 增加 `--dump-ptx`，断言输出含 `.entry` / `.target sm_`。这一阶段**不需要真 GPU 就能验证 codegen 正确性**。
+验收：`tools/verify-gpu-codegen.sh` 3/3——导出独立 gpu.module 含结构标记、离线 PTX 含 `.version/.target sm_/.entry`、主链路 CPU 回落返回 42。样例 `examples/gpu_kernel_showcase.lux`。**无 GPU 即可验证 codegen 正确性**；真设备执行仍需阶段 3 对齐 ABI 后有 GPU 的机器验证。
 
 ### 阶段 3：参数与内存（`Ptr<T>` / `Array<T>`）
 
@@ -139,7 +135,6 @@ kernel 把 64 位结果写入 `p_out` 指向的 device 槽。阶段 3 会扩展�
 
 ## 7. 一句话回答
 
-> GPU 不是「再加个 pass」就能解决的：当前 dispatch 是假的，设备代码一行没有。
-> 最务实的第一步是**让 backend 真参与 dispatch + 用固定 PTX 打通链路**（不需要 CUDA Toolkit），
-> 第二步用 MLIR GPU dialect 离线生成 PTX（不需要真 GPU 就能验证），
-> 第三步再解决 `Ptr/Array` 参数搬运，第四步扩到 oneAPI/Vulkan 的 SPIR-V。
+> GPU 不是「再加个 pass」就能解决的。最务实的第一步是**让 backend 真参与 dispatch + 用固定 PTX 打通链路**（不需要 CUDA Toolkit），
+> 第二步用 MLIR GPU dialect 离线生成 PTX（不需要真 GPU 就能验证）——前两步已完成；
+> 第三步解决 `Ptr/Array` 参数搬运并把 PTX 自动注册到 runtime（ABI v2），第四步扩到 oneAPI/Vulkan 的 SPIR-V。

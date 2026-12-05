@@ -248,6 +248,7 @@ d = a * 2.0 - 1.0            # 可链式，+ - * / 均已发射 linalg.generic
 
 s = array.sum(a)             # 全数组归约 -> f64，发射 reduction linalg.generic
 m = array.mean(a)            # 全数组均值 -> f64（整数数组也转 f64）
+dot = array.dot(Array[1,2,3], Array[4,5,6])  # i64 点积 -> 32，下沉 Zig SIMD 热路径
 v = a[1:3]                   # 左闭右开切片，memref.subview 零拷贝（不复制元素）
 y = v[0] + array.sum(v)      # 切片结果可继续参与索引、逐元素运算与归约
 ```
@@ -268,6 +269,7 @@ y = v[0] + array.sum(v)      # 切片结果可继续参与索引、逐元素运�
   逐元素组合直接搭车受益**
 - `array.iadd(a, b)` / `array.imul(a, b)`（原地运算）：等长同类型数组逐元素加/乘，**结果直接写回 `a` 的 buffer，不新分配 memref**。发射 `linalg.generic` 时把 `a` 同时列为 `ins[0]` 与 `outs[0]`，返回的 SSA 就是 `a` 自身（memref 引用语义）。适合 `a = a + b` 这类热路径，避免临时数组与堆分配；语义要求 `a` 之后不再依赖旧值
 - `array.sin(a)` / `array.cos(a)` / `array.exp(a)` / `array.log(a)` / `array.sqrt(a)`（SLEEF 批量数学）：只接受 `Array<f64>`，**原地写回并返回同一数组**（零分配）。emitter 用 `memref.extract_aligned_pointer_as_index` 取连续 buffer 地址，经 `llvm.inttoptr` 转成 `!llvm.ptr` 后调用 `lume_math_*_batch8`；runtime 按 AVX-512 → AVX2 → libm 标量逐级回落。数组长度非 8 倍数时由 runtime 处理尾部
+- `array.dot(a, b)`（数组热路径下沉 Zig）：只接受两个**等长 `Array<i64>`**，返回 `i64`。与 `sum` 的 `linalg.generic` 标量降级不同，emitter 直接把两个 memref 的连续 buffer 交给 runtime 的 `lume_array_dot_i64`，Zig 用 4 路 i64 SIMD 乘加 + 尾部标量处理。静态长度不等在 emitter 报错；`examples/array_dot_showcase.lux` 覆盖 7 元素（SIMD + 尾部）与 4 元素（单 SIMD 块），结果 198
 - 阶段三未采用 MLIR 23 的 `linalg-vectorization` pass：CAPI 未注册该 pass，且
   `transform-interpreter` 的 sequence 残留无法翻译到 LLVM IR；改为 emitter 直发 vector op，
   更可控且不影响阶段一/二的 linalg.generic 路径

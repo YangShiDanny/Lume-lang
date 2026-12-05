@@ -112,8 +112,15 @@ class LumePipeline(private val mlirLib: String) {
         return info
     }
 
+    /** 最近一次 emit() 产出的 @gpu.kernel 设备模块（独立 MLIR，可为空串）。 */
+    var lastGpuModule: String = ""
+        private set
+
     fun emit(module: Module, info: SemanticInfo, entry: String?, boundsCheck: Boolean = true): String = try {
-        MlirEmitter().emit(module, info, entry, boundsCheck)
+        val emitter = MlirEmitter()
+        val mlir = emitter.emit(module, info, entry, boundsCheck)
+        lastGpuModule = emitter.gpuModuleText()
+        mlir
     } catch (e: MlirEmitException) {
         throw CompileException(Stage.EMIT, e.message ?: "MLIR 生成失败")
     }

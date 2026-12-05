@@ -35,6 +35,7 @@ fun main(args: Array<String>) {
               -o <file.mlir>   输出生成的 MLIR
               --out <dir>      输出 lowered MLIR / LLVM IR
               --emit-only      只到 MLIR 生成阶段，不调用 MLIR C API
+              --dump-gpu-module <file> 导出 @gpu.kernel 的独立 gpu.module MLIR
               --no-bounds-check 关闭数组下标 cf.assert（默认开启，静态可证安全会自动消除）
               --mlir-lib <lib> liblume-mlir-capi 路径
               --runtime-info   打印运行时信息后退出
@@ -60,7 +61,8 @@ fun main(args: Array<String>) {
     val entry = option("--main")
     val mlirOutput = option("-o")
     val outDir = option("--out")
-    val emitOnly = "--emit-only" in args
+    val gpuModuleOutput = option("--dump-gpu-module")
+    val emitOnly = "--emit-only" in args || gpuModuleOutput != null
     val boundsCheck = "--no-bounds-check" !in args
     val nativeDir = defaultNativeDir()
     val mlirLib = option("--mlir-lib") ?: "$nativeDir/liblume-mlir-capi.so"
@@ -72,6 +74,11 @@ fun main(args: Array<String>) {
             val module = pipeline.parse(tokens)
             val info = pipeline.analyze(module)
             val mlir = pipeline.emit(module, info, entry, boundsCheck)
+            if (gpuModuleOutput != null) {
+                NativeFiles.writeText(gpuModuleOutput, pipeline.lastGpuModule)
+                System.err.println("[LumeC] GPU module -> $gpuModuleOutput")
+                return
+            }
             if (mlirOutput != null) NativeFiles.writeText(mlirOutput, mlir) else println(mlir)
             return
         }
@@ -110,10 +117,12 @@ fun main(args: Array<String>) {
                             append("\"math_backend\":").append(jsonString(rt.mathBackend())).append(',')
                             append("\"math_sleef_ready\":").append(rt.mathSleefReady()).append(',')
                             append("\"math_sleef_selftest\":").append(rt.mathSleefSelftest()).append(',')
+                            append("\"array_dot_selftest\":").append(rt.dotSelftest()).append(',')
                             append("\"str_find\":").append(find).append(',')
                             append("\"str_count\":").append(count).append(',')
                             append("\"str_utf8_count\":").append(utf8).append(',')
                             append("\"log_dropped\":").append(rt.droppedLogs()).append(',')
+                            append("\"log_filtered\":").append(rt.filteredLogs()).append(',')
                             append("\"last_error\":").append(jsonString(rt.lastError()))
                             append('}')
                         }

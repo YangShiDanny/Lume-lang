@@ -71,14 +71,15 @@
 - [x] **全局数组常量静态存储（修复 alloca 悬空 bug）**：顶层 `a = Array[...]` 原先发射 `memref.alloca` 的 `func.call @__lume_const_a()`，描述符指向栈帧，返回后悬空，多次调用覆盖同一栈区导致 `a[2]+(a+b)[2]` 得 36 而非 63。改为 `memref.global "private" constant @a_data = dense<[...]>` + 返回 `memref.get_global`，`constTypes` 也从 `!llvm.ptr` 修正为真实 `memref<NxT>`。`examples/global_array_showcase.lux`=63，固化进 `verify.sh` 第 21 组。仅字面量元素走静态存储，含表达式元素回退旧路径（只读场景）
 - [x] **数组下标边界检查 + 编译期消除**：安全模式下 `arr[i]` 发 `cf.assert(0<=i<len)`（越界 abort 而非静默越界读），编译期可证安全时自动消除；`--no-bounds-check` 全局关闭。`examples/bounds_check_showcase.lux`=110，固化进 `verify.sh` 第 20 组。注意全局数组常量返回类型有既有 bug（`!llvm.ptr` 声明 vs memref 实际），样例用函数内局部数组规避
 - [x] **SLEEF 语言层内建 `array.sin/cos/exp/log/sqrt`**：`ArrayBuiltins.mathOp` 识别单 `Array<f64>` 参数，Semantics 做类型检查并登记 builtin effect；emitter 用 `memref.extract_aligned_pointer_as_index` + `llvm.inttoptr` 把连续 buffer 同时作 src/dst 传给 `lume_math_*_batch8`，原地写回零分配（runtime 自动 AVX-512/AVX2/libm 回落）。`examples/array_math_showcase.lux` 返回 5，固化进 `verify.sh` 第 19 组；`docs/syntax.md` 同步
+- [x] **数组热路径下沉 Zig：`array.dot(a, b)`**：Zig runtime 导出 `lume_array_dot_i64`（4 路 i64 SIMD 乘加 + 尾部标量）与 `lume_array_dot_selftest`；emitter 用与 SLEEF 相同的 buffer 指针提取链路调用 runtime，跳过 linalg 的标量降级。Semantics 限定两个等长 `Array<i64>`，emitter 编译期检查静态长度。`examples/array_dot_showcase.lux`=198，固化进 `verify.sh` 第 23 组；JVM/native 绑定 + `--runtime-info --json` 的 `array_dot_selftest` 字段同步，ffi/cinterop 头文件补声明
+- [x] **zerolog 结构化日志增强**：① Zig runtime 新增 `lume_log_structured` + `lume_log_set_callback_ex`，字段用二进制 TLV（str/i64/f64/bool），热路径只 memcpy；② `lume_log_set_level` / `lume_log_set_sampling` 在生产者侧过滤，`lume_log_filtered_count()` 与环满 `dropped` 分开统计；③ `LogFields.kt` 放 commonMain，JVM（Panama upcall 解析 TLV 填 `LogEvent.fields`）与 Native（cinterop `staticCFunction` 回调）输出对齐。`tools/verify-log.sh` 6/6（TLV 往返、级别过滤、采样位置、旧回调兼容），固化进 `verify.sh` 第 24 组
+- [x] **GPU 阶段 2：前端自动 PTX codegen（离线）**：emitter 对 `@gpu.kernel` 额外发独立 `gpu.module @lume_gpu_kernels { gpu.func @lume_kernel(%out: memref<1xi64>, %p0..%p3: i64) kernel { ... } }`（只支持 i64 参数/返回，与阶段 1 ABI 对齐）；`GpuPtx.kt` 用本地 MLIR 23 工具链 `mlir-opt --convert-gpu-to-nvvm` → `--convert-nvvm-to-llvm` → 拆 `gpu.module` 包裹（否则 translate 只产空 IR）→ `mlir-translate --mlir-to-llvmir` → `llc -mtriple=nvptx64-nvidia-cuda` 得 PTX。CLI 加 `--dump-gpu-module` / `--dump-ptx`；`tools/verify-gpu-codegen.sh` 3/3（module 结构 + PTX 标记 + CPU 回落 42）。**PTX 自动注册/launch 推到阶段 3**：阶段 2 设备签名 9 参数（memref 展开）与阶段 1 launch ABI 5 参数不一致，v0.1 默认仍 CPU 回落；详见 `docs/gpu-codegen-plan.md`
 
 ---
 
 ## 🚧 WIP（已开工，未收尾）
 
-- [ ] **zerolog 日志增强**：当前 SPSC 环 + 后台线程格式化 + Panama upcall 已落地；待补 ① 结构化字段（key/value 二进制 TLV，zerolog 的 `Str()/Int()` 语义）② 采样与级别过滤在生产者侧生效（减少环压力）③ native 侧 cinterop 回调与 JVM 对齐
 - [ ] **循环向量化**：`affine-super-vectorize` 实测对当前标量累加循环无有效产出（reduction 选项语法也受限），暂不硬接；等类 NumPy 的 `linalg.generic` 落地后由 `linalg-vectorization` 自动获得收益，无需为标量循环单独写优化器
-- [ ] **GPU 阶段 2：前端自动 PTX codegen**：阶段 1 的设备链路已通，但前端 emitter 尚未注册 PTX（`lume_gpu_register_kernel_ptx`），所以 v0.1 实际仍走 CPU；路线见 `docs/gpu-codegen-plan.md`（emitter 发 `gpu.module` → `gpu-lower-to-nvvm-pipeline` → LLVM NVPTX emit PTX → 注册）。Level-Zero / Vulkan compute pipeline 属阶段 4
 - [ ] **MLIR CAPI 静态链接**：runtime 已静态链接，但 MLIR 仍是动态库；把 CAPI 静态归档交给 cinterop 后才能得到真正单文件 native 可执行文件
 - [ ] **StringZilla SIMD dispatch 链接**：vendor 里的 AVX2/AVX-512 内核已内置，但静态库在当前 10MB `/tmp` 与链接器内存限制下会被打爆；当前先走稳定的 header-only serial/SWAR shim
 - [ ] **StringZilla GPU 批量 API**：源码已 vendor 且许可证已打包，但 CUDA/HIP/Metal 内核面向 `strs.*` 批量 tape 操作；评估见 docs/stringzilla-gpu.md，尚未接入 Lume 内建
@@ -101,6 +102,7 @@
 - [ ] 包管理器与模块系统
 - [ ] 完整单文件发布（MLIR CAPI 也静态链接）与稳定发布流程
 - [ ] 正式基准套件与文档站
+- [ ] **新手入门教程（暂缓，等开发稳定后再写）**：`docs/getting-started.md`，**只教怎么用 Lume**（安装 → 第一个 `.lux` → 语法速览 → 编译/运行 → 常见错误），**不写路线图/规划**；风格要吸引新手但别堆表情符号，多用 Mermaid 思维导图与流程图、表格、小步示例。当前仍在开发期，先登记不写
 
 ### 优化路线图（收益 / 工作量排序）
 
@@ -125,7 +127,7 @@
 - [x] **原地运算 / 避免临时数组分配**：`array.iadd(a, b)` / `array.imul(a, b)` 发射 `linalg.generic` 时把左数组同时作 `ins[0]` 与 `outs[0]`，结果直接写回左 buffer，返回同一 SSA（memref 引用语义），不新分配。`examples/array_inplace_showcase.lux`=198，verify.sh 第 17 组断言（正则检查 ins/outs 同 SSA ≥2）
 - [x] **内存布局优化**：所有数组 buffer（`Array[...]` 字面量 / 逐元素运算 out / 向量 vadd/vmul out）与全局数组常量统一 64 字节对齐——emitter 加 `alignedAlloca()` 发 `memref.alloca() {alignment = 64}`，全局常量发 `memref.global ... {alignment = 64}`；LLVM IR 实测 `alloca ... align 64` 与 `@x_data = private constant ... align 64`。连续布局由 `memref<NxT>` 保证。verify.sh 第 22 组断言
 - [~] **自动分块 tiling —— 当前不适用**：Lume v0.1 只有一维 `Array<T>`，没有二维/矩阵类型与 `linalg.matmul`，无可分块的嵌套循环。等引入矩阵/多维数组后再做（届时用 `linalg.tiling` / `scf.for` 分块，与 64B 对齐配合）
-- [ ] **数组运算下沉 Zig 热路径**：利用 Zig 的零开销内存布局 + SIMD + C ABI；配合 SLEEF 批量数学
+- [x] **数组运算下沉 Zig 热路径 `array.dot(a, b)`**：runtime 导出 `lume_array_dot_i64`（Zig `@Vector(4,i64)` 乘加 + 尾部标量，`lume_array_dot_selftest` 覆盖 SIMD+尾部），emitter 把两个 memref 连续 buffer 经 `extract_aligned_pointer_as_index` → `llvm.inttoptr` 直接传给 runtime，不走 linalg 标量降级；`examples/array_dot_showcase.lux`=198，verify.sh 第 23 组断言（emit 2 calls / LLVM 2 calls / selftest=0）。与 SLEEF 批量数学共用同一条「数组 buffer 直接下沉 runtime」链路
 
 **四、库层算法能力（不是通用提速，作为标准库）**
 - [ ] memoization（记忆化）、动态规划自动推导、启发式搜索、自动微分
@@ -166,8 +168,11 @@ EXPECTED=216 bash tools/verify.sh examples/compiler_opt_showcase.lux # 常量折
 EXPECTED=198 bash tools/verify.sh examples/array_inplace_showcase.lux # 数组原地运算
 EXPECTED=110 bash tools/verify.sh examples/bounds_check_showcase.lux # 边界检查 + 编译期消除
 EXPECTED=63 bash tools/verify.sh examples/global_array_showcase.lux   # 全局数组常量静态存储
+EXPECTED=198 bash tools/verify.sh examples/array_dot_showcase.lux     # Zig SIMD 数组点积热路径
+bash tools/verify-log.sh                                             # zerolog TLV/过滤/采样/回调兼容
 bash tools/verify-bounds-runtime.sh                   # 越界 abort 运行时验收（子进程隔离），2/2
 bash tools/verify-gpu-dispatch.sh                     # GPU 阶段 1：PTX 注册/诊断/回落，4/4
+bash tools/verify-gpu-codegen.sh                      # GPU 阶段 2：独立 gpu.module -> 离线 PTX -> CPU 回落，3/3
 bash tools/bench-stringzilla.sh                       # StringZilla 吞吐基准
 java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \
   "$HOME/WorkBuddy/tmp/LumeLang/lumec.jar" \

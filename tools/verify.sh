@@ -11,6 +11,18 @@ EXPECTED="${EXPECTED:-172}"
 
 mkdir -p "$BASE" "$OUT"
 
+# liblume-mlir-capi.so 的 RUNPATH 指向 apt 版 MLIR 库目录；部分沙箱里该目录的
+# 兼容 symlink（libedit.so.2 等）会失效，显式补进 LD_LIBRARY_PATH 才能 dlopen。
+MLIR_LIBDIR="$BASE/mlir-root/usr/lib/llvm-23/lib"
+MLIR_DEPS="$BASE/mlir-deps"
+# mlir-deps 必须排在 LIBDIR 前面：LIBDIR 里可能有失效的兼容 symlink。
+if [ -d "$MLIR_LIBDIR" ]; then
+    export LD_LIBRARY_PATH="$MLIR_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if [ -d "$MLIR_DEPS" ]; then
+    export LD_LIBRARY_PATH="$MLIR_DEPS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
 echo "=> 0. 准备 Zig 原生运行时（FFI / 数学 / 日志 / GPU）"
 if [ ! -s "$BASE/lume-native/liblume_rt.so" ]; then
     bash "$ROOT/tools/setup-mlir.sh" >/dev/null
@@ -477,6 +489,53 @@ if [ -f "$ALIGN_SRC" ]; then
         echo "   [PASS] 数组 64B 对齐 (100; alloca align64=$ALIGN_ALLOCA; global align64=$ALIGN_GL)"
     else
         echo "   [FAIL] 数组对齐异常: value='$ALIGN_VAL' alloca=$ALIGN_ALLOCA global=$ALIGN_GL" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- 数组热路径下沉 Zig
+echo "=> 23. 数组点积下沉 Zig SIMD 热路径（array.dot）"
+DOT_SRC="$ROOT/examples/array_dot_showcase.lux"
+if [ -f "$DOT_SRC" ]; then
+    DOT_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$DOT_SRC" --main answer --out "$OUT/array_dot" 2>/dev/null | tail -1)
+    java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$DOT_SRC" --main answer --emit-only 2>/dev/null > "$OUT/array_dot_emitted.mlir"
+    DOT_EMIT=$(grep -c 'func.call @lume_array_dot_i64' "$OUT/array_dot_emitted.mlir" || true)
+    DOT_LL=$(grep -c 'call i64 @lume_array_dot_i64' "$OUT/array_dot/verify.ll" 2>/dev/null || true)
+    DOT_SELFTEST=$(printf '%s' "$INFO" | grep -o '"array_dot_selftest":[0-9-]*' | cut -d: -f2)
+    if [ "$DOT_VAL" = "198" ] && [ "$DOT_EMIT" -eq 2 ] && [ "$DOT_LL" -ge 2 ] && \
+       [ "$DOT_SELFTEST" = "0" ]; then
+        echo "   [PASS] Zig SIMD 点积 (198; emit 2 calls; LLVM 2 calls; selftest=$DOT_SELFTEST)"
+    else
+        echo "   [FAIL] 数组点积异常: value='$DOT_VAL' emit=$DOT_EMIT ll=$DOT_LL selftest='$DOT_SELFTEST'" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- zerolog 结构化日志
+echo "=> 24. zerolog 结构化日志（TLV / 生产者侧过滤 / 旧回调兼容）"
+if [ -f "$ROOT/tools/verify-log.sh" ]; then
+    LOG_OK=0
+    if bash "$ROOT/tools/verify-log.sh" > "$OUT/verify_log.txt" 2>&1; then LOG_OK=1; fi
+    LOG_FIELD=$(printf '%s' "$INFO" | grep -c '"log_filtered":' || true)
+    if [ "$LOG_OK" -eq 1 ] && [ "$LOG_FIELD" -eq 1 ]; then
+        echo "   [PASS] 结构化日志 (6/6 断言; runtime-info 含 log_filtered)"
+    else
+        echo "   [FAIL] 结构化日志异常: script_ok=$LOG_OK log_filtered_field=$LOG_FIELD" >&2
+        tail -20 "$OUT/verify_log.txt" >&2 || true
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- GPU 阶段 2 离线 PTX codegen
+echo "=> 25. GPU 阶段 2：@gpu.kernel 离线 PTX codegen"
+if [ -f "$ROOT/tools/verify-gpu-codegen.sh" ]; then
+    if bash "$ROOT/tools/verify-gpu-codegen.sh" > "$OUT/verify_gpu_codegen.txt" 2>&1; then
+        echo "   [PASS] GPU codegen (独立 gpu.module + PTX .entry/.target + CPU 回落 42)"
+    else
+        echo "   [FAIL] GPU codegen 异常" >&2
+        tail -20 "$OUT/verify_gpu_codegen.txt" >&2 || true
         exit 1
     fi
 fi

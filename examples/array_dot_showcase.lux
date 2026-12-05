@@ -1,0 +1,21 @@
+# 数组热路径下沉 Zig 验收：array.dot(a, b) -> i64
+# runtime 用 4 路 i64 SIMD 乘加 + 尾部标量；emitter 直接把两个 memref 的连续 buffer
+# 传给 lume_array_dot_i64，不走 linalg.generic 降级出的标量循环。
+#   [1..7] · [2..8] = 2+6+12+20+30+42+56 = 168（4 路 SIMD + 3 个尾部标量）
+#   [1,2,3,4] · 自身 = 1+4+9+16 = 30（恰好一个 SIMD 块）
+# answer = 168 + 30 = 198
+
+check = () -> (ok: i64):
+    a = Array[1, 2, 3, 4, 5, 6, 7]
+    b = Array[2, 3, 4, 5, 6, 7, 8]
+    d1 = array.dot(a, b)
+
+    c = Array[1, 2, 3, 4]
+    d2 = array.dot(c, c)
+
+    v = d1 + d2
+    v
+
+answer = () -> (v: i64):
+    v = check()
+    v

@@ -26,6 +26,8 @@ fun main(args: Array<String>) {
               -o <file.mlir>   输出生成的 MLIR
               --out <dir>      输出 lowered MLIR / LLVM IR
               --emit-only      只到 MLIR 生成阶段，不调用 MLIR C API
+              --dump-gpu-module <file> 导出 @gpu.kernel 的独立 gpu.module MLIR
+              --dump-ptx <dir> 离线把 gpu.module 降级为 PTX（含 .entry/.target），需 mlir-opt/llc
               --no-bounds-check 关闭数组下标 cf.assert（默认开启，静态可证安全会自动消除）
               --mlir-lib <so>  liblume-mlir-capi.so 路径
               --rt-lib <so>    liblume_rt.so 路径（Zig 原生运行时）
@@ -50,7 +52,9 @@ fun main(args: Array<String>) {
     val entry = option("--main")
     val mlirOutput = option("-o")
     val outDir = option("--out")?.let { File(it) }
-    val emitOnly = "--emit-only" in args
+    val gpuModuleOutput = option("--dump-gpu-module")
+    val ptxDir = option("--dump-ptx")
+    val emitOnly = "--emit-only" in args || gpuModuleOutput != null || ptxDir != null
     val boundsCheck = "--no-bounds-check" !in args
     val home = System.getenv("HOME")?.takeIf { it.isNotBlank() } ?: System.getProperty("user.home")
     val nativeDir = "$home/WorkBuddy/tmp/LumeLang/lume-native"
@@ -67,6 +71,27 @@ fun main(args: Array<String>) {
             val module = pipeline.parse(tokens)
             val info = pipeline.analyze(module)
             val mlir = pipeline.emit(module, info, entry, boundsCheck)
+            if (gpuModuleOutput != null || ptxDir != null) {
+                val gpuMlir = pipeline.lastGpuModule
+                if (gpuMlir.isEmpty()) {
+                    System.err.println("[LumeC] 源码中没有 @gpu.kernel，无可导出的设备模块")
+                }
+                if (gpuModuleOutput != null) {
+                    File(gpuModuleOutput).parentFile?.mkdirs()
+                    File(gpuModuleOutput).writeText(gpuMlir)
+                    System.err.println("[LumeC] GPU module -> $gpuModuleOutput")
+                }
+                if (ptxDir != null) {
+                    val dir = File(ptxDir)
+                    dir.mkdirs()
+                    if (gpuMlir.isNotEmpty()) {
+                        val ptx = GpuPtx.codegen(gpuMlir, dir)
+                        System.err.println("[LumeC] PTX -> ${ptx.absolutePath}")
+                        println(ptx.readText())
+                    }
+                }
+                return
+            }
             if (mlirOutput != null) {
                 File(mlirOutput).parentFile?.mkdirs()
                 File(mlirOutput).writeText(mlir)
@@ -111,10 +136,12 @@ fun main(args: Array<String>) {
                             append("\"math_backend\":").append(jsonString(rt.mathBackend())).append(',')
                             append("\"math_sleef_ready\":").append(rt.mathSleefReady()).append(',')
                             append("\"math_sleef_selftest\":").append(rt.mathSleefSelftest()).append(',')
+                            append("\"array_dot_selftest\":").append(rt.dotSelftest()).append(',')
                             append("\"str_find\":").append(find).append(',')
                             append("\"str_count\":").append(count).append(',')
                             append("\"str_utf8_count\":").append(utf8).append(',')
                             append("\"log_dropped\":").append(rt.droppedLogs()).append(',')
+                            append("\"log_filtered\":").append(rt.filteredLogs()).append(',')
                             append("\"last_error\":").append(jsonString(rt.lastError()))
                             append('}')
                         }

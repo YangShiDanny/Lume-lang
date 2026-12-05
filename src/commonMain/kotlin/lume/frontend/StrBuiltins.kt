@@ -84,6 +84,15 @@ object ArrayBuiltins {
         return field.name.takeIf { it in setOf("sin", "cos", "exp", "log", "sqrt") }
     }
 
+    /** 识别 `array.dot(a, b)`：Zig 4 路 SIMD i64 点积，下沉 runtime 热路径。 */
+    fun dotOp(call: Call): Boolean {
+        val field = call.callee as? Field ?: return false
+        return (field.target as? Ident)?.name == "array" && field.name == "dot"
+    }
+
     /** 批量数学对应的 runtime 符号。 */
     fun mathSymbol(op: String): String = "lume_math_${op}_batch8"
+
+    /** 点积对应的 runtime 符号。 */
+    const val dotSymbol: String = "lume_array_dot_i64"
 }

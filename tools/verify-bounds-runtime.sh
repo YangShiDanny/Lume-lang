@@ -8,6 +8,10 @@ BASE="${HOME}/WorkBuddy/tmp/LumeLang"
 JAR="$BASE/lumec.jar"
 OUT="$BASE/e2e/bounds_runtime"
 mkdir -p "$OUT"
+for d in "$BASE/mlir-root/usr/lib/llvm-23/lib" "$BASE/mlir-deps"; do
+    [ -d "$d" ] || continue
+    export LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+done
 
 JAVA=(java --enable-native-access=ALL-UNNAMED -Xmx512m -cp "$JAR" lume.frontend.LumeCliKt)
 

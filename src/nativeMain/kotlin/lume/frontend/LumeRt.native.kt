@@ -4,7 +4,10 @@ import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.CPointed
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.LongVar
+import kotlinx.cinterop.UByteVar
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.cstr
@@ -30,7 +33,12 @@ enum class GpuBackend(val label: String, val code: Int) {
     }
 }
 
-data class LogEvent(val level: Int, val target: String, val message: String)
+data class LogEvent(
+    val level: Int,
+    val target: String,
+    val message: String,
+    val fields: Map<String, LogFields.Value> = emptyMap(),
+)
 
 data class RtValue(val kind: Int, val bits: Long) {
     companion object {
@@ -55,6 +63,30 @@ private object NativeLogSink {
         val m = message.readString(messageLen.toInt())
         val event = LogEvent(level, t, m)
         handler?.invoke(event) ?: println("[${levelName(level)}] $t: $m")
+    }
+
+    /** 与 JVM 的 LumeLogSink.onLogEx 对齐：解析 TLV 后填充 LogEvent.fields。 */
+    val callbackEx = staticCFunction {
+            level: Int,
+            target: CPointer<ByteVar>?,
+            targetLen: ULong,
+            message: CPointer<ByteVar>?,
+            messageLen: ULong,
+            fields: CPointer<UByteVar>?,
+            fieldsLen: ULong,
+            _: COpaquePointer?,
+        ->
+        val t = target.readString(targetLen.toInt())
+        val m = message.readString(messageLen.toInt())
+        val parsed = if (fields == null || fieldsLen == 0UL) {
+            emptyMap()
+        } else {
+            LogFields.parse(ByteArray(fieldsLen.toInt()) { fields[it].toByte() })
+        }
+        val event = LogEvent(level, t, m, parsed)
+        handler?.invoke(event) ?: println(
+            "[${levelName(level)}] $t: $m" + parsed.entries.joinToString("") { " ${it.key}=${it.value}" }
+        )
     }
 
     private fun CPointer<ByteVar>?.readString(len: Int): String {
@@ -87,7 +119,7 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         }
         val rc = lume_rt_init()
         if (rc != 0) throw LumeRtException("lume_rt_init 返回 $rc")
-        lume_log_set_callback(NativeLogSink.callback, null)
+        lume_log_set_callback_ex(NativeLogSink.callbackEx, null)
         started = true
     }
 
@@ -210,6 +242,13 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         }
     }
 
+    /** 一维 i64 数组点积，Zig 4 路 SIMD。 */
+    fun dot(a: CPointer<LongVar>, b: CPointer<LongVar>, n: Long): Long =
+        lume_array_dot_i64(a, b, n.toULong())
+
+    /** 0 = SIMD 点积数值正确, 1 = 不符。 */
+    fun dotSelftest(): Int = lume_array_dot_selftest()
+
     // ------------------------------------------------------------ 日志
 
     fun log(level: Int, target: String, message: String) = memScoped {
@@ -217,6 +256,23 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         val (m, mLen) = bytes(message, this)
         lume_log(level, t, tLen, m, mLen)
     }
+
+    /** 结构化日志：字段由 LogFields 编码成 TLV，在回调线程解析。 */
+    fun log(level: Int, target: String, message: String, fields: LogFields) = memScoped {
+        val (t, tLen) = bytes(target, this)
+        val (m, mLen) = bytes(message, this)
+        val data = fields.toByteArray()
+        val f = if (data.isEmpty()) null else allocArray<UByteVar>(data.size).also {
+            for (i in data.indices) it[i] = data[i].toUByte()
+        }
+        lume_log_structured(level, t, tLen, m, mLen, f, data.size.toULong())
+    }
+
+    /** 生产者侧被级别/采样过滤掉的事件数。 */
+    fun filteredLogs(): Long = lume_log_filtered_count().toLong()
+
+    fun setLogLevel(level: Int) { lume_log_set_level(level) }
+    fun setLogSampling(interval: Int) { lume_log_set_sampling(interval.toUInt()) }
 
     // ------------------------------------------------------------ GPU
 

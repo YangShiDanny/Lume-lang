@@ -15,6 +15,15 @@ class MlirEmitter {
     private val stringGlobals = StringBuilder()
     /** 全局数组常量的静态存储声明（memref.global），避免 alloca 栈帧返回后悬空。 */
     private val arrayGlobals = StringBuilder()
+    /**
+     * GPU 阶段 2：`@gpu.kernel` 的独立设备模块。不混进主 module，避免 func/cf/llvm
+     * 方言污染设备路径；由 CLI 导出后经 mlir-opt → mlir-translate → llc 离线产 PTX。
+     * 固定 ABI：kernel 名 lume_kernel，参数 4×i64 + out memref<1xi64>，与阶段 1 对齐。
+     */
+    private val gpuModules = StringBuilder()
+
+    /** 导出所有 `@gpu.kernel` 的独立 MLIR 模块（可为空字符串）。 */
+    fun gpuModuleText(): String = gpuModules.toString()
     private var counter = 0
     private var stringCounter = 0
 
@@ -79,6 +88,8 @@ class MlirEmitter {
         for (op in listOf("sin", "cos", "exp", "log", "sqrt")) {
             sb.appendLine("  func.func private @${ArrayBuiltins.mathSymbol(op)}(!llvm.ptr, !llvm.ptr, i64)")
         }
+        // 数组热路径：Zig 4 路 i64 SIMD 点积（两个只读 buffer + 元素数）。
+        sb.appendLine("  func.func private @${ArrayBuiltins.dotSymbol}(!llvm.ptr, !llvm.ptr, i64) -> i64")
         for (d in module.decls) {
             when (d) {
                 is FnDecl -> emitFn(d)
@@ -205,6 +216,10 @@ class MlirEmitter {
         val retTy = info.functionReturns[f.name]?.let { mlirType(it) }?.takeIf { it.isNotEmpty() }
         currentRetTy = retTy
 
+        // GPU 阶段 2：@gpu.kernel 额外产出一个独立 gpu.module（设备侧）。
+        // 用完全独立的状态快照与临时 buffer，避免 SSA 计数/env 污染主模块发射。
+        if (f.annotations.any { it.name == "gpu.kernel" }) emitGpuModule(f, retTy)
+
         val params = f.fn.sig.params.mapIndexed { i, p ->
             val name = "%p$i"
             env[p.name] = name
@@ -260,6 +275,82 @@ class MlirEmitter {
         sb.appendLine()
         currentExit = null
         currentRetTy = null
+    }
+
+    /**
+     * GPU 阶段 2：为一个 @gpu.kernel 函数发射独立设备模块。
+     *
+     * 设备侧 ABI 固定（与 runtime 阶段 1 对齐）：
+     *   gpu.func @lume_kernel(%out: memref<1xi64>, %p0..%p3: i64) kernel
+     * 参数少于 4 个补 0，多于 4 个在语义层已拒绝。函数体复用 emitBlockValue，
+     * 得到 i64 结果后 store 进 %out；kernel 含 !llvm.ptr/struct 等宿主方言时
+     * 跳过（明确报错），避免把不可降级的操作带进 NVVM 链路。
+     *
+     * 用 sb 的长度快照 + truncate 把设备代码搬到 gpuModules，不污染主 module；
+     * SSA 计数共享是安全的（各 module 独立命名空间），但 env/storage 必须快照恢复，
+     * 因为紧随其后的主模块 emitFn 会重新初始化它们。
+     */
+    private fun emitGpuModule(f: FnDecl, retTy: String?) {
+        if (retTy == null || retTy != "i64") {
+            throw MlirEmitException("@gpu.kernel ${f.name} 的返回槽当前只支持 i64（设备 ABI 限制）")
+        }
+        val params = f.fn.sig.params
+        if (params.size > 4) {
+            throw MlirEmitException("@gpu.kernel ${f.name} 最多 4 个标量参数（设备 ABI 限制）")
+        }
+        if (params.any { mlirType(it.ty) != "i64" }) {
+            throw MlirEmitException("@gpu.kernel ${f.name} 当前只支持 i64 参数（阶段 2 最小实现）")
+        }
+
+        val savedEnv = LinkedHashMap(env)
+        val savedTypes = LinkedHashMap(varTypes)
+        val savedStorage = LinkedHashMap(storage)
+        val savedTerminated = blockTerminated
+        val savedExit = currentExit
+        val savedRetTy = currentRetTy
+        val sbStart = sb.length
+
+        try {
+            env = LinkedHashMap()
+            varTypes = LinkedHashMap()
+            storage = LinkedHashMap()
+            blockTerminated = false
+            currentExit = null
+            currentRetTy = retTy
+
+            params.forEachIndexed { i, p ->
+                env[p.name] = "%p$i"
+                varTypes[p.name] = "i64"
+            }
+
+            gpuModules.appendLine("gpu.module @lume_gpu_kernels {")
+            gpuModules.appendLine("  gpu.func @lume_kernel(%out: memref<1xi64>, %p0: i64, %p1: i64, %p2: i64, %p3: i64) kernel {")
+
+            val result = emitBlockValue(f.fn.body)
+                ?: throw MlirEmitException("@gpu.kernel ${f.name} 的函数体没有 i64 结果")
+            if (result.second != "i64") {
+                throw MlirEmitException("@gpu.kernel ${f.name} 的结果类型为 ${result.second}，设备 ABI 要求 i64")
+            }
+            val deviceBody = sb.substring(sbStart)
+            sb.setLength(sbStart)
+
+            deviceBody.lines().filter { it.isNotBlank() }.forEach { gpuModules.appendLine("  $it") }
+            val c0 = fresh()
+            gpuModules.appendLine("    $c0 = arith.constant 0 : index")
+            gpuModules.appendLine("    memref.store ${result.first}, %out[$c0] : memref<1xi64>")
+            gpuModules.appendLine("    gpu.return")
+            gpuModules.appendLine("  }")
+            gpuModules.appendLine("}")
+            gpuModules.appendLine()
+        } finally {
+            // emitBlockValue 的副作用代码已随 sb truncate 清除；状态必须恢复给主模块 emitFn。
+            env = savedEnv
+            varTypes = savedTypes
+            storage = savedStorage
+            blockTerminated = savedTerminated
+            currentExit = savedExit
+            currentRetTy = savedRetTy
+        }
     }
 
     private fun emitConstInit(b: Binding) {
@@ -670,6 +761,41 @@ class MlirEmitter {
         return a.first to a.second
     }
 
+    /**
+     * array.dot(a, b) -> i64：把两个 Array<i64> 的连续 buffer 直接交给 Zig runtime 的
+     * 4 路 SIMD 点积，避免 linalg 降级出来的标量循环。静态长度不等直接编译期拒绝。
+     */
+    private fun emitArrayDot(e: Call): Pair<String, String> {
+        if (e.args.size != 2) throw MlirEmitException("array.dot 需要 2 个数组参数")
+        val emitted = e.args.map { emitExpr(it) ?: throw MlirEmitException("array.dot 参数没有值") }
+        val arrays = emitted.map {
+            parseArrayType(it.second)
+                ?: throw MlirEmitException("array.dot 只接受 Array<i64>，实际 ${it.second}")
+        }
+        arrays.forEach { (n, elemTy) ->
+            if (elemTy != "i64") throw MlirEmitException("array.dot 只接受 Array<i64>，实际 $elemTy")
+            if (n != arrays[0].first) {
+                throw MlirEmitException("array.dot 两侧长度不等：${arrays[0].first} / $n")
+            }
+        }
+        val ptrs = emitted.map { (v, ty) ->
+            val idx = fresh()
+            sb.appendLine("  $idx = memref.extract_aligned_pointer_as_index $v : $ty -> index")
+            val raw = fresh()
+            sb.appendLine("  $raw = builtin.unrealized_conversion_cast $idx : index to i64")
+            val p = fresh()
+            sb.appendLine("  $p = llvm.inttoptr $raw : i64 to !llvm.ptr")
+            p
+        }
+        val cn = constant(arrays[0].first.toString(), "i64")
+        val res = fresh()
+        sb.appendLine(
+            "  $res = func.call @${ArrayBuiltins.dotSymbol}(${ptrs[0]}, ${ptrs[1]}, $cn) " +
+                ": (!llvm.ptr, !llvm.ptr, i64) -> i64"
+        )
+        return res to "i64"
+    }
+
     private fun emitCall(e: Call): Pair<String, String>? {
         val strSpec = StrBuiltins.of(e)
         if (strSpec != null) return emitStrCall(e, strSpec)
@@ -681,6 +807,7 @@ class MlirEmitter {
         if (inplaceOp != null) return emitInplaceBinary(inplaceOp, e)
         val mathOp = ArrayBuiltins.mathOp(e)
         if (mathOp != null) return emitMathBatch(mathOp, e)
+        if (ArrayBuiltins.dotOp(e)) return emitArrayDot(e)
         val name = (e.callee as? Ident)?.name
             ?: throw MlirEmitException("只支持直接调用具名函数")
         if (name == "println") {
@@ -1276,10 +1403,12 @@ class MlirEmitter {
             val cname = (e.callee as? Ident)?.name
             val reduce = ArrayBuiltins.of(e)
             val vectorOp = ArrayBuiltins.vectorOp(e)
+            val isDot = ArrayBuiltins.dotOp(e)
             when {
                 reduce == "mean" -> "f64"
                 reduce == "sum" -> typeOf(e.args.firstOrNull() ?: NilLit)?.let { parseArrayType(it)?.second }
                 vectorOp != null -> typeOf(e.args.firstOrNull() ?: NilLit)
+                isDot -> "i64"
                 else -> StrBuiltins.of(e)?.let { mlirType(TypeRef(it.result)) }
                     ?: cname?.let { info.functionReturns[it] }?.let { mlirType(it) }?.takeIf { it.isNotEmpty() }
             }
