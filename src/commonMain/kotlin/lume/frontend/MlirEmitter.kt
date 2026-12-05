@@ -13,6 +13,8 @@ class MlirEmitter {
 
     private val sb = StringBuilder()
     private val stringGlobals = StringBuilder()
+    /** 全局数组常量的静态存储声明（memref.global），避免 alloca 栈帧返回后悬空。 */
+    private val arrayGlobals = StringBuilder()
     private var counter = 0
     private var stringCounter = 0
 
@@ -38,11 +40,24 @@ class MlirEmitter {
     fun emit(module: Module, info: SemanticInfo, entry: String? = null, boundsCheck: Boolean = true): String {
         this.info = info
         funcs = info.functions
-        constTypes = info.globals.mapValues { (_, t) -> mlirType(t) }
+        // 全局数组常量的真实 MLIR 类型是 memref<NxT>：语义层 TypeRef 只记 Array<T>，
+        // 长度要从 ArrayLit 元素数取。若沿用 mlirType(Array)=!llvm.ptr，
+        // emitConstInit 会声明返回 !llvm.ptr 却 return memref，MLIR 验证失败。
+        constTypes = info.globals.mapValues { (name, t) ->
+            if (t.name == "Array") {
+                val lit = module.decls.filterIsInstance<Binding>().firstOrNull { it.name == name }?.value
+                val elem = t.args.firstOrNull()?.name ?: "i64"
+                when (lit) {
+                    is ArrayLit -> arrayType(lit.elements.size, mlirType(TypeRef(elem)))
+                    else -> mlirType(t)
+                }
+            } else mlirType(t)
+        }
         this.boundsCheck = boundsCheck
 
         sb.clear()
         stringGlobals.clear()
+        arrayGlobals.clear()
         counter = 0
         stringCounter = 0
         env = LinkedHashMap()
@@ -75,7 +90,10 @@ class MlirEmitter {
         if (entry != null) emitMain(entry)
         sb.appendLine("}")
 
-        return sb.toString().replace("module {\n", "module {\n" + stringGlobals.toString())
+        return sb.toString().replace(
+            "module {\n",
+            "module {\n" + stringGlobals.toString() + arrayGlobals.toString(),
+        )
     }
 
     // ---------- 基础设施 ----------
@@ -104,6 +122,14 @@ class MlirEmitter {
 
     /** 一维数组类型 memref<NxT>，N 来自字面量；标量元素用默认 mlirType 映射。 */
     private fun arrayType(len: Int, elemTy: String): String = "memref<${len}x$elemTy>"
+
+    /**
+     * 数组 buffer 统一 64 字节对齐（AVX-512 一个 cache line），让 memref 首地址
+     * 落在向量 load/store 的自然边界上。降级后 LLVM IR 是 `alloca ... align 64`。
+     * 标量返回槽（memref<1xT> 的 var 绑定）不必对齐，避免无谓栈空间浪费。
+     */
+    private fun alignedAlloca(ty: String): String =
+        "memref.alloca() {alignment = 64} : $ty"
 
     /** 从 memref<NxT> 解析 (N, T)；非数组返回 null。 */
     private fun parseArrayType(ty: String): Pair<Int, String>? {
@@ -243,13 +269,40 @@ class MlirEmitter {
         env = LinkedHashMap(); varTypes = LinkedHashMap(); storage = LinkedHashMap()
 
         val ty = constTypes[b.name] ?: "i64"
+        // 数组常量必须用 memref.global 静态存储：若用 emitArrayLit 的 memref.alloca，
+        // 描述符指向函数栈帧，func.call 返回后悬空，后续调用覆盖同一栈区导致数据错乱。
+        // 元素须为字面量才能生成 dense<>；非常量元素回退原路径（调用方保证只读）。
+        val lit = b.value as? ArrayLit
+        val allLiteral = lit?.elements?.all { it is IntLit || it is FloatLit || it is BoolLit } == true
+        if (lit != null && allLiteral && ty.startsWith("memref<")) {
+            val dense = lit.elements.joinToString(", ") {
+                when (it) {
+                    is IntLit -> "${it.value}"
+                    is FloatLit -> "${it.value}"
+                    is BoolLit -> if (it.value) "1" else "0"
+                    else -> "0" // allLiteral 已保证不会走到
+                }
+            }
+            val gname = "__lume_const_${b.name}_data"
+            arrayGlobals.appendLine("  memref.global \"private\" constant @$gname : $ty = dense<[$dense]> {alignment = 64}")
+            sb.appendLine("func.func @__lume_const_${b.name}() -> $ty {")
+            sb.appendLine("  %g = memref.get_global @$gname : $ty")
+            sb.appendLine("  return %g : $ty")
+            sb.appendLine("}")
+        } else {
+            fallbackConstInit(b, ty)
+        }
+        sb.appendLine()
+
+        env = savedEnv; varTypes = savedTypes; storage = savedStorage
+    }
+
+    /** 非字面量元素常量的回退路径（保留原行为）。 */
+    private fun fallbackConstInit(b: Binding, ty: String) {
         sb.appendLine("func.func @__lume_const_${b.name}() -> $ty {")
         val value = emitExpr(b.value)
         sb.appendLine("  return ${value?.first ?: zero(ty)} : $ty")
         sb.appendLine("}")
-        sb.appendLine()
-
-        env = savedEnv; varTypes = savedTypes; storage = savedStorage
     }
 
     /** 供后端 JIT 调用的无参入口 */
@@ -366,7 +419,7 @@ class MlirEmitter {
         }
         val ty = arrayType(vals.size, elemTy)
         val ptr = fresh()
-        sb.appendLine("  $ptr = memref.alloca() : $ty")
+        sb.appendLine("  $ptr = ${alignedAlloca(ty)}")
         vals.forEachIndexed { i, v ->
             val idx = constant("$i", "index")
             sb.appendLine("  memref.store ${v.first}, $ptr[$idx] : $ty")
@@ -495,7 +548,7 @@ class MlirEmitter {
         }
         val outTy = arrayType(len, elemTy)
         val out = fresh()
-        sb.appendLine("  $out = memref.alloca() : $outTy")
+        sb.appendLine("  $out = ${alignedAlloca(outTy)}")
 
         val insValues = mutableListOf<String>()
         val insTypes = mutableListOf<String>()
@@ -538,7 +591,7 @@ class MlirEmitter {
         val out = fresh()
         val zero = constant(if (isFloat(elemTy)) "0.0" else "0", elemTy)
         val c0 = constant("0", "index")
-        sb.appendLine("  $out = memref.alloca() : $outTy")
+        sb.appendLine("  $out = ${alignedAlloca(outTy)}")
         val va = fresh()
         val vb = fresh()
         sb.appendLine("  $va = vector.transfer_read ${a.first}[$c0], $zero : ${a.second}, $vecTy")

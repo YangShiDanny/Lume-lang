@@ -357,6 +357,32 @@ export fn lume_math_sqrt_batch8(src: [*]const f64, dst: [*]f64, n: usize) void {
     lume_sleef_sqrt_batch8(src, dst, @intCast(n));
 }
 
+// ---------------------------------------------------------------- 数组热路径（Zig SIMD）
+//
+// 与 linalg.generic 降级出的标量循环不同，这里直接发 Zig 的 4 路 i64 向量乘加，
+// 让前端把长数组归约下沉到 runtime。调用方（emitter）用 memref 静态长度保证 a/b 各有 n 个元素。
+
+/// 一维 i64 数组点积；4 路 SIMD 累加 + 尾部标量，零分配、无越界访问。
+export fn lume_array_dot_i64(a: [*]const i64, b: [*]const i64, n: usize) i64 {
+    var acc: @Vector(4, i64) = @splat(0);
+    var i: usize = 0;
+    while (i + 4 <= n) : (i += 4) {
+        const va: @Vector(4, i64) = .{ a[i], a[i + 1], a[i + 2], a[i + 3] };
+        const vb: @Vector(4, i64) = .{ b[i], b[i + 1], b[i + 2], b[i + 3] };
+        acc += va * vb;
+    }
+    var total: i64 = @reduce(.Add, acc);
+    while (i < n) : (i += 1) total += a[i] * b[i];
+    return total;
+}
+
+/// 0 = 通过, 1 = 数值不符。7 个元素覆盖 4 路 SIMD + 3 个尾部标量。
+export fn lume_array_dot_selftest() c_int {
+    const a = [_]i64{ 1, 2, 3, 4, 5, 6, 7 };
+    const b = [_]i64{ 2, 3, 4, 5, 6, 7, 8 };
+    return if (lume_array_dot_i64(a[0..].ptr, b[0..].ptr, a.len) == 168) 0 else 1;
+}
+
 // ---------------------------------------------------------------- 字符串：StringZilla
 //
 // 算法全部来自 vendor/stringzilla（C 99，运行时按 CPU 能力 dispatch 到 AVX2/AVX-512/SWAR）。

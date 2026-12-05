@@ -1,7 +1,7 @@
 # Lume 项目 TODO
 
 > 更新：2026-12-05 · 状态以 `tools/verify.sh` 端到端验证和 `examples/str_showcase.lux` 为准。
-> 图例：✅ 已完成 · 🚧 WIP（已开工，未收尾）· ⬜ 未完成（规划中）
+> 图例：✅ 已完成 · 🚧 WIP（已开工，未收尾）· ⬜ 未完成（规划中）· [~] 当前架构不适用（前置特性未引入）
 
 ## 性能优化总纲（整理自 2026-12-05 讨论）
 
@@ -68,6 +68,7 @@
 ---
 
 - [x] **SLEEF 批量数学接入（runtime 层）**：vendor SLEEF 4.0.0 + 依赖 tlfloat 1.15.0 到 `core/native/vendor/sleef/`（archlinuxcn 清华镜像拉包解包，无 root）；`lume_sleef_shim.c` 用 `dladdr` 自定位 + `dlopen` 动态加载，CPU 特性检测 AVX-512 优先/AVX2 次之，缺库自动回落 libm；`lume_rt.zig` 导出 `lume_math_{sin,cos,exp,log,sqrt}_batch8` + `backend/ready/selftest`；JVM/Native 两侧接线，`--runtime-info --json` 增 `math_backend/math_sleef_ready/math_sleef_selftest`。`tools/verify-sleef.sh` 5 算子 × (8/16/10/3) 元素全匹配 libm，固化进 `verify.sh` 第 18 组。许可证 **BSL-1.0**（非早期误记的 BSD-3），补 `licenses/SLEEF-BSL-1.0.txt` 与 THIRD_PARTY_NOTICES
+- [x] **全局数组常量静态存储（修复 alloca 悬空 bug）**：顶层 `a = Array[...]` 原先发射 `memref.alloca` 的 `func.call @__lume_const_a()`，描述符指向栈帧，返回后悬空，多次调用覆盖同一栈区导致 `a[2]+(a+b)[2]` 得 36 而非 63。改为 `memref.global "private" constant @a_data = dense<[...]>` + 返回 `memref.get_global`，`constTypes` 也从 `!llvm.ptr` 修正为真实 `memref<NxT>`。`examples/global_array_showcase.lux`=63，固化进 `verify.sh` 第 21 组。仅字面量元素走静态存储，含表达式元素回退旧路径（只读场景）
 - [x] **数组下标边界检查 + 编译期消除**：安全模式下 `arr[i]` 发 `cf.assert(0<=i<len)`（越界 abort 而非静默越界读），编译期可证安全时自动消除；`--no-bounds-check` 全局关闭。`examples/bounds_check_showcase.lux`=110，固化进 `verify.sh` 第 20 组。注意全局数组常量返回类型有既有 bug（`!llvm.ptr` 声明 vs memref 实际），样例用函数内局部数组规避
 - [x] **SLEEF 语言层内建 `array.sin/cos/exp/log/sqrt`**：`ArrayBuiltins.mathOp` 识别单 `Array<f64>` 参数，Semantics 做类型检查并登记 builtin effect；emitter 用 `memref.extract_aligned_pointer_as_index` + `llvm.inttoptr` 把连续 buffer 同时作 src/dst 传给 `lume_math_*_batch8`，原地写回零分配（runtime 自动 AVX-512/AVX2/libm 回落）。`examples/array_math_showcase.lux` 返回 5，固化进 `verify.sh` 第 19 组；`docs/syntax.md` 同步
 
@@ -114,16 +115,16 @@
 - [x] **范围分析 / 边界检查消除**：先补安全模式（`arr[i]` 默认发 `cf.assert(0<=i<len)`，降级成 `puts + abort`），再做编译期消除——整数字面量下标与静态长度比较、常量边界 for 的归纳变量范围 `[lo,hi) ⊆ [0,len)` 且 SSA 未被重绑，两类均省略检查。`--no-bounds-check` 可全局关闭。`examples/bounds_check_showcase.lux`=110（safe_const/safe_loop 零检查，unsafe_index 1 检查），固化进 `verify.sh` 第 20 组。嵌套循环用栈式保存/恢复范围
 
 **二、运行时特化（热点代码，收益高、成本更高）**
-- [ ] **单态化 monomorphization**：按实参类型生成特化版本（f64 数组一份、i64 一份），消除动态类型分发；Zig/Rust 思路
-- [ ] **类型特化缓存**：同函数反复传同类型时缓存分派分支；若保留 `def` 动态函数则这是提速关键
-- [ ] **追踪 JIT（Tracing JIT）**：只记录热点路径，把重复循环/数组运算翻译成机器码（Numba/PyPy/LuaJIT 路线）；最高上限、工作量巨大，非必做
+- [~] **单态化 monomorphization —— 当前不适用**：Lume v0.1 是**静态类型**，`FnSig.params` 带 `TypeRef`、`emitCall` 静态绑定具名函数，没有泛型函数或 `def` 动态函数，也没有 `Any`/union/动态分发。函数天然已单态，没有可消除的动态类型分发。此项只有在引入泛型函数（`fn id<T>(x:T)->T`）或多态值后才成立，届时按实参 `Array<f64>` / `Array<i64>` 各生成一份特化版本
+- [~] **类型特化缓存 —— 当前不适用**：同上，无动态函数/运行时类型判断可缓存。若未来引入 `def` 动态绑定或 Any 类型再加
+- [ ] **追踪 JIT（Tracing JIT）**：只记录热点路径，把重复循环/数组运算翻译成机器码（Numba/PyPy/LuaJIT 路线）；最高上限、工作量巨大，非必做。注：当前已有 MLIR JIT（整模块编译执行），追踪 JIT 是更细粒度的热点特化，两者不冲突
 
 **三、数组/数值专属（对 Lume 最值钱）**
 - [x] **SIMD 向量化**：`vector.transfer_read/write` + `arith.addi/muli on vector<NxT>`，阶段三已落地
 - [x] **相邻 linalg 融合**：`linalg-fuse-elementwise-ops` 已接入 pipeline
 - [x] **原地运算 / 避免临时数组分配**：`array.iadd(a, b)` / `array.imul(a, b)` 发射 `linalg.generic` 时把左数组同时作 `ins[0]` 与 `outs[0]`，结果直接写回左 buffer，返回同一 SSA（memref 引用语义），不新分配。`examples/array_inplace_showcase.lux`=198，verify.sh 第 17 组断言（正则检查 ins/outs 同 SSA ≥2）
-- [ ] **内存布局优化**：连续 + 对齐存储，方便预取与缓存命中（`memref` 布局映射 / `align` 属性）
-- [ ] **自动分块 tiling**：大矩阵切成适配 CPU 缓存的小块
+- [x] **内存布局优化**：所有数组 buffer（`Array[...]` 字面量 / 逐元素运算 out / 向量 vadd/vmul out）与全局数组常量统一 64 字节对齐——emitter 加 `alignedAlloca()` 发 `memref.alloca() {alignment = 64}`，全局常量发 `memref.global ... {alignment = 64}`；LLVM IR 实测 `alloca ... align 64` 与 `@x_data = private constant ... align 64`。连续布局由 `memref<NxT>` 保证。verify.sh 第 22 组断言
+- [~] **自动分块 tiling —— 当前不适用**：Lume v0.1 只有一维 `Array<T>`，没有二维/矩阵类型与 `linalg.matmul`，无可分块的嵌套循环。等引入矩阵/多维数组后再做（届时用 `linalg.tiling` / `scf.for` 分块，与 64B 对齐配合）
 - [ ] **数组运算下沉 Zig 热路径**：利用 Zig 的零开销内存布局 + SIMD + C ABI；配合 SLEEF 批量数学
 
 **四、库层算法能力（不是通用提速，作为标准库）**
@@ -164,6 +165,7 @@ EXPECTED=5 bash tools/verify.sh examples/array_math_showcase.lux # array.sin/cos
 EXPECTED=216 bash tools/verify.sh examples/compiler_opt_showcase.lux # 常量折叠/CSE/LICM
 EXPECTED=198 bash tools/verify.sh examples/array_inplace_showcase.lux # 数组原地运算
 EXPECTED=110 bash tools/verify.sh examples/bounds_check_showcase.lux # 边界检查 + 编译期消除
+EXPECTED=63 bash tools/verify.sh examples/global_array_showcase.lux   # 全局数组常量静态存储
 bash tools/verify-bounds-runtime.sh                   # 越界 abort 运行时验收（子进程隔离），2/2
 bash tools/verify-gpu-dispatch.sh                     # GPU 阶段 1：PTX 注册/诊断/回落，4/4
 bash tools/bench-stringzilla.sh                       # StringZilla 吞吐基准

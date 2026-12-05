@@ -443,4 +443,42 @@ PY
     fi
 fi
 
+# ---------------------------------------------------------------- 全局数组常量
+echo "=> 21. 全局数组常量静态存储（memref.global，避免 alloca 悬空）"
+GA_SRC="$ROOT/examples/global_array_showcase.lux"
+if [ -f "$GA_SRC" ]; then
+    GA_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$GA_SRC" --main answer --out "$OUT/global_array" 2>/dev/null | tail -1)
+    java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$GA_SRC" --main answer --emit-only 2>/dev/null > "$OUT/global_array_emitted.mlir"
+    # emit 必须有 2 个 memref.global + 2 个 get_global；LLVM IR 里不能有 @__lume_const_*_data 的 alloca
+    GA_GLOBALS=$(grep -c 'memref.global "private" constant @__lume_const_.*_data' "$OUT/global_array_emitted.mlir" || true)
+    GA_GET=$(grep -c 'memref.get_global @__lume_const_.*_data' "$OUT/global_array_emitted.mlir" || true)
+    GA_LL=$(grep -cE '^@__lume_const_.*_data = private constant' "$OUT/global_array/verify.ll" 2>/dev/null || true)
+    if [ "$GA_VAL" = "63" ] && [ "$GA_GLOBALS" -eq 2 ] && [ "$GA_GET" -eq 2 ] && [ "$GA_LL" -eq 2 ]; then
+        echo "   [PASS] 全局数组常量 (63; emit 2 global+2 get; LLVM IR 2 静态常量)"
+    else
+        echo "   [FAIL] 全局数组常量异常: value='$GA_VAL' globals=$GA_GLOBALS get=$GA_GET ll=$GA_LL" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- 数组内存对齐
+echo "=> 22. 数组内存布局对齐（64 字节 / AVX-512 cache line）"
+ALIGN_SRC="$ROOT/examples/array_vector_showcase.lux"
+if [ -f "$ALIGN_SRC" ]; then
+    ALIGN_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$ALIGN_SRC" --main answer --out "$OUT/align_vec" 2>/dev/null | tail -1)
+    ALIGN_ALLOCA=$(grep -cE 'alloca.*align 64' "$OUT/align_vec/verify.ll" 2>/dev/null || true)
+    # 全局数组常量也走 64 字节对齐
+    ALIGN_GL=$(grep -cE '@__lume_const_.*_data = private constant.*align 64' \
+        "$OUT/align_global/verify.ll" 2>/dev/null || true)
+    if [ "$ALIGN_VAL" = "100" ] && [ "$ALIGN_ALLOCA" -ge 3 ] && [ "$ALIGN_GL" -ge 1 ]; then
+        echo "   [PASS] 数组 64B 对齐 (100; alloca align64=$ALIGN_ALLOCA; global align64=$ALIGN_GL)"
+    else
+        echo "   [FAIL] 数组对齐异常: value='$ALIGN_VAL' alloca=$ALIGN_ALLOCA global=$ALIGN_GL" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

@@ -1,0 +1,14 @@
+# 全局数组常量验收：修复 __lume_const_* 声明返回 !llvm.ptr 却 return memref 的类型 bug
+# a/b 是顶层全局数组常量，真实 MLIR 类型是 memref<3xi64>
+#   a[2] = 30
+#   a + b = [11,22,33], c[2] = 33
+# answer = 30 + 33 = 63
+a = Array[10, 20, 30]
+b = Array[1, 2, 3]
+
+answer = () -> (v: i64):
+    x = a[2]
+    c = a + b
+    y = c[2]
+    v = x + y
+    v

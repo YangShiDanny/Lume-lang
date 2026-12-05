@@ -396,6 +396,10 @@ struct Vec3:
 
 > **规则**：顶层 `IDENT = ...` 的判定靠 lookahead——`=` 后是 `(` 且括号内是 `)` 或 `IDENT :` → 函数；否则绑定。这条规则已在 Parser 的 `isFunctionLike()` 实现。
 
+**数组内存对齐**：所有数组 buffer（字面量 / 逐元素运算输出 / 向量 vadd·vmul 输出）统一 `memref.alloca() {alignment = 64}`，全局数组常量用 `memref.global ... {alignment = 64}`，降级后 LLVM IR 是 `alloca ... align 64` / `@x_data = private constant ... align 64`。64 字节 = AVX-512 一个 cache line，让向量 load/store 落在自然边界，配合 SIMD 数学与向量化逐元素运算。
+
+**顶层数组常量**：`a = Array[10, 20, 30]` 发射成 `memref.global "private" constant @a_data : memref<3xi64> = dense<[10, 20, 30]> {alignment = 64}` + 一个返回 `memref.get_global` 的 `@__lume_const_a()`。**不能**用 `memref.alloca` 在函数栈帧构造再返回——描述符会在 `func.call` 返回后悬空，后续调用复用同一栈区会覆盖数据（曾导致 `a[2] + (a+b)[2]` 得 36 而非 63）。只有元素全是字面量（整/浮点/布尔）的数组走静态存储；含表达式元素时回退旧路径，仅适用于只读场景。`examples/global_array_showcase.lux`=63 固化进 `verify.sh` 第 21 组断言。
+
 ---
 
 ## 8. 已实现 vs 规划中（速查表）
