@@ -836,10 +836,10 @@ class MlirEmitter {
         if (e.args.size != spec.arity) {
             throw MlirEmitException("str 内建需要 ${spec.arity} 个参数，实际 ${e.args.size} 个")
         }
-        // hash 的第二个参数是 seed，bytesum/utf8_count/grapheme_count/word_count 只有一个字符串参数。
+        // hash 的第二个参数是 seed，bytesum/utf8_count/grapheme_count/word_count/sentence_count 只有一个字符串参数。
         val stringArgCount = if (spec.symbol in setOf(
                 "lume_str_hash", "lume_str_bytesum", "lume_str_utf8_count",
-                "lume_str_grapheme_count", "lume_str_word_count",
+                "lume_str_grapheme_count", "lume_str_word_count", "lume_str_sentence_count",
                 "lume_str_to_lower", "lume_str_to_upper"
             )) 1 else 2
         val emitted = e.args.mapIndexed { i, arg ->
@@ -870,7 +870,7 @@ class MlirEmitter {
                 values += asI64(EmitValue(seed.first, seed.second)); types += "i64"
             }
             "lume_str_bytesum", "lume_str_utf8_count",
-            "lume_str_grapheme_count", "lume_str_word_count",
+            "lume_str_grapheme_count", "lume_str_word_count", "lume_str_sentence_count",
             "lume_str_to_lower", "lume_str_to_upper" -> addStr(0)
             else -> { addStr(0); addStr(1) }
         }

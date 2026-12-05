@@ -1,0 +1,58 @@
+# 仓库换行与二进制标记
+# 默认所有文本文件在仓库内统一 LF，检出时按平台转换由这里显式控制。
+* text=auto eol=lf
+
+# Windows 脚本必须 CRLF；PowerShell 反引号续行对行尾敏感，统一后避免解析歧义。
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 源码与配置显式 LF，避免 CI 上 shell/Make/Gradle 读到 CRLF。
+*.sh text eol=lf
+*.bash text eol=lf
+*.zig text eol=lf
+*.kt text eol=lf
+*.kts text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.py text eol=lf
+*.gradle text eol=lf
+*.properties text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.lux text eol=lf
+*.mlir text eol=lf
+*.ll text eol=lf
+*.ptx text eol=lf
+*.rsp text eol=lf
+
+# 上游 vendor 快照保持原始字节，不做换行归一化。
+core/native/vendor/** -text
+
+# 二进制产物/下载缓存不做 diff/merge/换行转换。
+*.deb binary
+*.tar binary
+*.tar.gz binary
+*.tar.xz binary
+*.tar.zst binary
+*.zip binary
+*.7z binary
+*.gz binary
+*.a binary
+*.so binary
+*.dylib binary
+*.dll binary
+*.exe binary
+*.jar binary
+*.class binary
+*.o binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary

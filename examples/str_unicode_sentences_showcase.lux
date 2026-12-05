@@ -1,0 +1,11 @@
+# UAX #29 句子边界计数端到端验收（StringZilla utf8_sentences serial 内核）。
+# "Hello world."=1，"One. Two! Three?"=3，"你好。世界！"=2，空串=0，合计 6。
+# 句末空白并入前一段；这里只用句号/叹号/问号这种明确终止符，避免缩写歧义。
+
+answer = () -> (r: i64):
+    s1 = str.sentence_count("Hello world.")
+    s2 = str.sentence_count("One. Two! Three?")
+    s3 = str.sentence_count("你好。世界！")
+    s4 = str.sentence_count("")
+    r = s1 + s2 + s3 + s4
+    r

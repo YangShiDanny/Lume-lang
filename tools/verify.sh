@@ -579,4 +579,22 @@ if [ -f "$SEG_SRC" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- UAX #29 句子边界计数
+echo "=> 28. str.sentence_count（UAX #29 句子分段）"
+SENT_SRC="$ROOT/examples/str_unicode_sentences_showcase.lux"
+if [ -f "$SENT_SRC" ]; then
+    SENT_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$SENT_SRC" --main answer --emit-only 2>/dev/null)
+    SENT_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$SENT_SRC" --main answer --out "$OUT/str_unicode_sentences" 2>/dev/null | tail -1)
+    SENT_DECL=$(printf '%s' "$SENT_EMIT" | grep -c 'func.func private @lume_str_sentence_count' || true)
+    SENT_CALLS=$(printf '%s' "$SENT_EMIT" | grep -c 'func.call @lume_str_sentence_count' || true)
+    if [ "$SENT_VAL" = "6" ] && [ "$SENT_DECL" -ge 1 ] && [ "$SENT_CALLS" -ge 4 ]; then
+        echo "   [PASS] UAX #29 句子分段计数 (结果=6, sentence_count 4 次调用, 声明已生成)"
+    else
+        echo "   [FAIL] 句子计数异常: value='$SENT_VAL' decl=$SENT_DECL calls=$SENT_CALLS" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

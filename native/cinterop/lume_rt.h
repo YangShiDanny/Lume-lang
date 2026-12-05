@@ -93,6 +93,7 @@ uint64_t lume_str_bytesum(const char *text, size_t length);
 int64_t lume_str_utf8_count(const char *text, size_t length);
 int64_t lume_str_grapheme_count(const char *text, size_t length);
 int64_t lume_str_word_count(const char *text, size_t length);
+int64_t lume_str_sentence_count(const char *text, size_t length);
 void lume_str_lower_ascii(char *buf, size_t length);
 void lume_str_upper_ascii(char *buf, size_t length);
 size_t lume_str_len(const char *text);

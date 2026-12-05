@@ -29,9 +29,10 @@
 #include "stringzilla/utf8_runes.h"
 /* Unicode 大小写无关比较：serial scaffolding 只引入 utf8_runes/fold 子集，编译产物 ~48KB。 */
 #include "stringzilla/utf8_uncased/serial.h"
-/* UAX #29 分段计数：字素簇 / 词边界的 serial 内核（含 tables，编译约 1s）。 */
+/* UAX #29 分段计数：字素簇 / 词边界 / 句子边界的 serial 内核（含 tables，编译约 1s）。 */
 #include "stringzilla/utf8_graphemes/serial.h"
 #include "stringzilla/utf8_wordbreaks/serial.h"
+#include "stringzilla/utf8_sentences/serial.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define LUME_SZ_EXPORT __attribute__((visibility("default")))
@@ -142,6 +143,19 @@ LUME_SZ_EXPORT sz_status_t lume_sz_utf8_wordbreaks_count_best(
     sz_size_t *lengths = (sz_size_t *)malloc(length * sizeof(sz_size_t));
     if (!lengths) return sz_bad_alloc_k;
     sz_status_t status = sz_utf8_wordbreaks_serial(text, length, lengths, length, count, stream);
+    free(lengths);
+    return status;
+}
+
+LUME_SZ_EXPORT sz_status_t lume_sz_utf8_sentences_count_best(
+    sz_cptr_t text, sz_size_t length, sz_size_t *count,
+    sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    *count = 0;
+    if (length == 0) return sz_success_k;
+    sz_size_t *lengths = (sz_size_t *)malloc(length * sizeof(sz_size_t));
+    if (!lengths) return sz_bad_alloc_k;
+    sz_status_t status = sz_utf8_sentences_serial(text, length, lengths, length, count, stream);
     free(lengths);
     return status;
 }

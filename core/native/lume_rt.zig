@@ -452,6 +452,10 @@ extern "c" fn lume_sz_utf8_wordbreaks_count_best(
     text: [*]const u8, length: usize, count: *usize,
     capabilities: SzCapability, stream: ?*anyopaque,
 ) c_int;
+extern "c" fn lume_sz_utf8_sentences_count_best(
+    text: [*]const u8, length: usize, count: *usize,
+    capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
 extern "c" fn lume_sz_utf8_iequal_best(
     a: [*]const u8, a_length: usize, b: [*]const u8, b_length: usize,
     equal: *SzBool, capabilities: SzCapability, stream: ?*anyopaque,
@@ -590,6 +594,14 @@ export fn lume_str_word_count(text: [*]const u8, text_len: usize) i64 {
     if (text_len == 0) return 0;
     var count: usize = 0;
     const status = lume_sz_utf8_wordbreaks_count_best(text, text_len, &count, str_caps, null);
+    return if (strOk(status)) @intCast(count) else -1;
+}
+
+/// UAX #29 句子边界段数：按 StringZilla serial 内核计数，句末空白并入前一段。
+export fn lume_str_sentence_count(text: [*]const u8, text_len: usize) i64 {
+    if (text_len == 0) return 0;
+    var count: usize = 0;
+    const status = lume_sz_utf8_sentences_count_best(text, text_len, &count, str_caps, null);
     return if (strOk(status)) @intCast(count) else -1;
 }
 

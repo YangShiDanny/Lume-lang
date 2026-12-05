@@ -550,6 +550,7 @@ suf   = str.ends_with("hello lume", "lume")     # bool
 chars = str.utf8_count("你好")               # 码点数（不是字节数）
 glyph = str.grapheme_count("👨‍👩‍👧‍👦")          # 可见字符数（UAX #29 字素簇）= 1
 words = str.word_count("hello world")        # 词边界段数 = 3（空白也算一段）
+sent  = str.sentence_count("One. Two! Three?")  # 句子边界段数 = 3
 h     = str.hash("lume", 0)                 # 第三参数是 seed
 sum   = str.bytesum("A")                    # 校验和
 lower = str.to_lower("HeLLo")               # ASCII 小写 -> "hello"
@@ -559,6 +560,7 @@ upper = str.to_upper("HeLLo")               # ASCII 大写 -> "HELLO"
 - 偏移/长度按**字节**计，返回 `i64`；`equal / iequal / starts_with / ends_with` 返回 `bool`，`compare` 返回 `i64`。空前缀/后缀视为匹配，长于文本时返回 `false`。
 - `iequal` 用 StringZilla 的 `utf8_uncased order` 做 Unicode 大小写无关比较（ASCII `A-Z/a-z` 与 Latin-1 扩展如 `Ä/ä` 都按 Unicode fold 逐码点比较）。它**不改变字符串长度**，因此 `ß ↔ SS` 这类一对多折叠不在覆盖范围；需要真折叠时仍用 `to_lower/to_upper` 的 ASCII 版或后续 Unicode fold 内建。
 - `grapheme_count` 用 StringZilla 的 UAX #29 字素簇内核：组合序列（`e` + 组合重音）和 ZWJ emoji 序列各算 **1** 个可见字符，所以 `grapheme_count("👨‍👩‍👧‍👦") = 1` 而 `utf8_count("👨‍👩‍👧‍👦") = 7`（码点数）。`word_count` 同样按 UAX #29，但**空白也是一个段**，故 `"hello world" = 3`（词、空格、词）；它不等于自然语言意义的「词数」。三者都返回 `i64`。
+- `sentence_count` 走同一个 UAX #29 句子边界内核，句末空白并入前一段：`"One. Two! Three?" = 3`，`"你好。世界！" = 2`，空串 = 0。缩写（如 `Dr.`）按 StringZilla 当前规则处理，不做额外词典例外；返回值同样是 `i64`。
 - `str` 内建只接受 `str` 类型参数；字符串字面量直接用全局数组长度，其他 `str` 值通过 `@lume_str_len` 取长度。
 - `to_lower/to_upper` 只做 ASCII（`A-Z/a-z`）转换；运行时把输入拷贝到 4 个轮换静态 buffer 后原地转换，返回指针仅在下一次转换前有效（非线程安全，与 `lume_rt_error` 同约定）。Unicode 大小写折叠仍是 WIP。
 - 实现位于 `core/native/lume_rt.zig`（`lume_str_*` C ABI）、`core/native/lume_stringzilla_shim.c`（StringZilla header-only serial/SWAR 内核）与 `core/native/vendor/stringzilla/`（v6 源码，含 SIMD dispatch）。

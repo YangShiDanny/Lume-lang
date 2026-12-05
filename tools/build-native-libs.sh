@@ -47,10 +47,36 @@ else
     fi
     mkdir -p "$BASE/zig-root"
     tar -xf "$BASE/$ZIG_PKG" -C "$BASE/zig-root" --strip-components=1
+    # 官方 tarball 把 zig 放在 zig-root 顶层，Arch/apt 包放在 zig-root/usr/bin。
+    # 下载成功但硬编码路径失败是本次 CI 的根因，这里统一递归查找。
+    ZIG=$(find "$BASE/zig-root" -maxdepth 4 -type f -name zig -print 2>/dev/null | head -1 || true)
+    if [ -z "$ZIG" ]; then
+      echo "解压后未找到 zig 可执行文件: $BASE/zig-root" >&2
+      exit 1
+    fi
+    chmod +x "$ZIG" 2>/dev/null || true
   fi
 fi
-export ZIG_LIB_DIR="$(dirname "$(dirname "$ZIG")")/lib/zig"
-export PATH="$(dirname "$ZIG"):$PATH"
+if [ ! -x "$ZIG" ]; then
+  echo "zig 不可执行: $ZIG" >&2
+  exit 1
+fi
+# 官方 tarball: <zig 目录>/lib/std/std.zig；Arch/apt: <zig 目录>/../lib/zig/std/std.zig。
+# 逐个候选探测，避免把 ZIG_LIB_DIR 指到错误目录后报晦涩的编译错误。
+ZIG_DIR="$(dirname "$ZIG")"
+ZIG_LIB_DIR=""
+for cand in "$ZIG_DIR/lib" "$ZIG_DIR/lib/zig" "$ZIG_DIR/../lib/zig" "$ZIG_DIR/../../lib/zig"; do
+  if [ -f "$cand/std/std.zig" ]; then
+    ZIG_LIB_DIR="$cand"
+    break
+  fi
+done
+if [ -z "$ZIG_LIB_DIR" ]; then
+  echo "未找到 Zig 标准库目录（std/std.zig），ZIG=$ZIG" >&2
+  exit 1
+fi
+export ZIG_LIB_DIR
+export PATH="$ZIG_DIR:$PATH"
 
 echo "==> 编译 liblume_rt.a"
 "$ZIG" build-obj -OReleaseFast -fPIC -lc \

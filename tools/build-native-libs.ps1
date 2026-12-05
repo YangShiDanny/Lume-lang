@@ -42,15 +42,25 @@ if (-not (Test-Path $zig)) {
 }
 
 Write-Host '==> 编译 liblume_rt.a'
-& $zig build-obj -target x86_64-windows-gnu -OReleaseFast -fPIC -lc `
-    -femit-bin="$Out\lume_rt.o" (Join-Path $Root 'core\native\lume_rt.zig')
+# 用参数数组 splatting，避免反引号续行在 CRLF/LF 混用时的解析歧义。
+$zigArgs = @(
+    'build-obj'
+    '-target', 'x86_64-windows-gnu'
+    '-OReleaseFast', '-fPIC', '-lc'
+    "-femit-bin=$Out\lume_rt.o"
+    (Join-Path $Root 'core\native\lume_rt.zig')
+)
+& $zig @zigArgs
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-& gcc -std=c11 -O2 -g0 -fPIC `
-    "-I$Root\core\native\vendor\stringzilla\c" `
-    "-I$Root\core\native\vendor\stringzilla\include" `
-    -c (Join-Path $Root 'core\native\lume_stringzilla_shim.c') `
-    -o "$Out\lume_stringzilla_shim.o"
+$gccArgs = @(
+    '-std=c11', '-O2', '-g0', '-fPIC'
+    "-I$Root\core\native\vendor\stringzilla\c"
+    "-I$Root\core\native\vendor\stringzilla\include"
+    '-c', (Join-Path $Root 'core\native\lume_stringzilla_shim.c')
+    '-o', "$Out\lume_stringzilla_shim.o"
+)
+& gcc @gccArgs
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 Remove-Item -Force "$Out\liblume_rt.a" -ErrorAction SilentlyContinue
@@ -65,10 +75,13 @@ if (-not $libs) { throw "未找到 MLIR C API 静态库: $libDir" }
 $rsp = Join-Path $Base 'lume-capi-libs.rsp'
 Set-Content -Path $rsp -Value $libs
 
-& clang++ -shared -o "$Out\liblume-mlir-capi.dll" `
-    -Wl,--whole-archive "@$rsp" -Wl,--no-whole-archive `
-    "-L$libDir" -lMLIR -lLLVM `
+$clangArgs = @(
+    '-shared', '-o', "$Out\liblume-mlir-capi.dll"
+    '-Wl,--whole-archive', "@$rsp", '-Wl,--no-whole-archive'
+    "-L$libDir", '-lMLIR', '-lLLVM'
     "-Wl,--out-implib,$Out\liblume-mlir-capi.dll.a"
+)
+& clang++ @clangArgs
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 Copy-Item (Join-Path $Root 'LICENSE') $Out -Force
