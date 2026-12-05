@@ -10,6 +10,7 @@
 ### 前端（Kotlin）
 - [x] 完整生命周期：Lexer → Parser → SemanticAnalyzer → MlirEmitter → MLIR verify → lowering → LLVM IR → JIT
 - [x] 语法：标注、效果 `!io/!gpu`、块表达式、struct/tuple 模式、闭区间 `..=`、提前 `return`、`match` 穷尽性
+- [x] **集合迭代 `for x in Array<T>`**：语义层允许 Array 迭代并把循环变量绑定为元素类型 T；emitter 用 `affine.for/scf.for` + `memref.load a[i]` 现场取元素，累加器语义不变。`examples/array_for_showcase.lux` 求和=100，固化进 `verify.sh` 第 14 组断言
 - [x] `gpu kernel(args)` 单一语法，调用方 `!gpu` 效果传播检查
 - [x] `str.*` 字符内建（`find / rfind / count / equal / compare / hash / bytesum / utf8_count`），语义与 MLIR 共用 `StrBuiltins.kt` 签名表
 - [x] **循环优化接线：`@unroll` + 常量边界自动 `affine.for`**——AST/Parser/Semantics/Emitter 全链路。字面量边界且 trip count ≤16 自动发 `affine.for`，`@unroll` 强制任意正数 trip 全展开，更大边界退回 `scf.for` 防代码爆炸；pipeline 接入 `func.func(affine-loop-unroll{unroll-factor=-1})` + `lower-affine`。实测：8 次→8 条 `llvm.mul`（结果 140）、4 次自动→4 条（14）、100 次保持 1 条循环体 `llvm.mul`（328350，emit 仍为 `scf.for`）。固化进 `verify.sh` 第 4/5 组断言；回归 `verify.lux` 172
@@ -20,6 +21,7 @@
 - [x] 数学分层：libm exact 档、LLVM 内建 fast 档、4 路向量 batch 档
 - [x] zerolog 风格日志：SPSC 环 + 后台线程格式化 + Panama upcall 回调
 - [x] GPU 按 CUDA → oneAPI → Vulkan 优先级探测，统一 launch ABI，无库时 CPU 回落
+- [x] **GPU 阶段 1：真 dispatch 骨架 + CUDA PTX 链路**：`BackendInfo.cuda_api` 解析 CUDA Driver 最小函数表；`lume_gpu_register_kernel_ptx` PTX 注册表（复制字符串）；`lume_gpu_launch_i64` 只在 CUDA ready + kernel 注册 PTX 时走设备路径，其他情况全回落 CPU；`lume_gpu_selftest` 用固定 PTX（a0+a1+a2+a3=100）自检，PTX 由驱动 JIT 不需 ptxas；Kotlin JVM/Native 两侧接线，`--runtime-info --json` 增 `gpu_cuda_api_ready` / `gpu_ptx_kernels`。`tools/verify-gpu-dispatch.sh` 4/4 通过（无 GPU 沙箱），`docs/gpu-codegen-plan.md` 阶段 1 标完成
 - [x] **StringZilla v6 合并**：`core/native/vendor/stringzilla/` 内置 C 99 源码，`lume_stringzilla_shim.c` 用 header-only 方式编译实际用到的 serial/SWAR 内核，不依赖系统安装包
 - [x] `lume_rt.zig` 的 `lume_sz_*` 适配层 + `lume_str_*` 扁平 C ABI + Kotlin Panama 绑定 + `--runtime-info` 版本/能力掩码冒烟输出
 - [x] 端到端样例：`examples/verify.lux`（172）、`examples/runtime_showcase.lux`（42）、`examples/str_showcase.lux`（80）
@@ -52,6 +54,7 @@
 - [x] **类 NumPy 阶段二：归约与零拷贝切片**：`array.sum/array.mean` 全数组归约（`linalg.generic` reduction iterator，0D memref 读回；mean 统一 f64）、`a[l:r]` 左闭右开切片（`memref.subview` 静态 offset/size/stride，零拷贝；边界限整数字面量并编译期越界检查）。`examples/array_reduce_showcase.lux`（sum+mean=15）、`array_slice_showcase.lux`（切片索引+归约=150）固化进 `verify.sh` 第 12 组断言
 - [x] **类 NumPy 阶段一：数组字面量 + 逐元素运算**：`Array[e1,...]` 解析/AST/类型推断（`Array<T>`）、编译期广播与元素类型检查（`SemanticAnalyzer.inferBinary`）、emitter 用 `memref<NxT>` + `linalg.generic`（`#map1d`/`#map0d`）发射 `+ - * /`，索引走 `memref.load`；降级管线新增 `convert-linalg-to-loops`（JVM/native 两侧）。`examples/array_showcase.lux`（广播=12）、`array_ops_showcase.lux`（数组+数组/f64 乘法=34）固化进 `verify.sh` 第 11 组断言
 - [x] **struct/tuple 模式匹配真正解构**：重写 `MlirEmitter.bindPatternVars`，`StructPat`/`TuplePat` 分支用 `llvm.extractvalue` 从聚合体 subject 逐字段取值并绑定子变量（原先重复绑定整个 SSA 导致取不到字段）；`repr(C)` 字段复用 `emitField` 的宽度适配。`examples/pattern_match_showcase.lux` 解构 Vec3 求和得 6，固化进 `verify.sh` 第 10 组断言
+- [x] **前后缀匹配内建** `str.starts_with/str.ends_with`：runtime 用 `lume_sz_equal_best` 比较等长前/后缀切片（空模式返回 true、超长返回 false），`StrBuiltins` + `MlirEmitter` 全链路接线。`examples/str_prefix_showcase.lux` 返回 4，固化进 `verify.sh` 第 15 组断言；`docs/syntax.md` 与 `docs/runtime-abi.md` 同步
 - [x] **ASCII 大小写内建** `str.to_lower/str.to_upper`：runtime 侧 `lume_str_to_lower/to_upper` 把只读字面量拷贝到 4 槽轮换静态 buffer 后原地 ASCII 转换（非线程安全、指针下次调用前有效）；`StrBuiltins` + `MlirEmitter.emitStrCall` 全链路接线。`examples/str_case_showcase.lux` 返回 1712，固化进 `verify.sh` 第 9 组断言；`docs/syntax.md` 与 `docs/runtime-abi.md` 同步
 
 ---
@@ -59,7 +62,7 @@
 ## 🚧 WIP（已开工，未收尾）
 
 - [ ] **循环向量化**：`affine-super-vectorize` 实测对当前标量累加循环无有效产出（reduction 选项语法也受限），暂不硬接；等类 NumPy 的 `linalg.generic` 落地后由 `linalg-vectorization` 自动获得收益，无需为标量循环单独写优化器
-- [ ] **GPU 设备端 codegen**：目前完成的是发现、统一调度与 CPU 回落；CUDA PTX / Level-Zero / Vulkan compute pipeline 尚未生成设备代码
+- [ ] **GPU 阶段 2：前端自动 PTX codegen**：阶段 1 的设备链路已通，但前端 emitter 尚未注册 PTX（`lume_gpu_register_kernel_ptx`），所以 v0.1 实际仍走 CPU；路线见 `docs/gpu-codegen-plan.md`（emitter 发 `gpu.module` → `gpu-lower-to-nvvm-pipeline` → LLVM NVPTX emit PTX → 注册）。Level-Zero / Vulkan compute pipeline 属阶段 4
 - [ ] **MLIR CAPI 静态链接**：runtime 已静态链接，但 MLIR 仍是动态库；把 CAPI 静态归档交给 cinterop 后才能得到真正单文件 native 可执行文件
 - [ ] **StringZilla SIMD dispatch 链接**：vendor 里的 AVX2/AVX-512 内核已内置，但静态库在当前 10MB `/tmp` 与链接器内存限制下会被打爆；当前先走稳定的 header-only serial/SWAR shim
 - [ ] **StringZilla GPU 批量 API**：源码已 vendor 且许可证已打包，但 CUDA/HIP/Metal 内核面向 `strs.*` 批量 tape 操作；评估见 docs/stringzilla-gpu.md，尚未接入 Lume 内建
@@ -72,8 +75,7 @@
 
 ## ⬜ 未完成（规划中）
 
-- [ ] GPU 三后端设备代码：CUDA PTX、oneAPI Level-Zero、Vulkan compute shader
-- [ ] 集合与泛型迭代：`for x in <collection>`（当前仅 `Range`）
+- [ ] GPU 阶段 3/4：Array/Ptr 参数 buffer 迁移（ABI 版本升 2）；CUDA 自动 PTX codegen 之外补 oneAPI Level-Zero、Vulkan compute shader 的 SPIR-V 路径
 - [ ] **类 NumPy 数组（分四阶段，收益最大的一块）**：核心是 `ptr + shape + strides` 视图语义 + 编译期广播检查 + `linalg.generic` 发射 + MLIR 现成 pass，**不自己写数组循环优化器**
   - [x] 阶段一 视图与逐元素：`Array<T>` 类型、`Array[...]` 字面量、`SemanticAnalyzer` 编译期广播拒绝、逐元素 `+ - * /` 发射 `linalg.generic`；验收 `Array[1,2,3] + 10` 广播=12、等长数组/f64 乘法=34（注：未做独立的 `lume_array_view` 运行时结构，阶段一直接用 `memref<NxT>`）
   - [ ] 阶段四 GPU / StringZilla 预留：`@gpu.kernel` 数组参数映射 `gpu.launch` buffer；`Strs` 作为特殊 `Array<str>` 的接入评估（与 `docs/stringzilla-gpu.md` 对齐，不与通用 `Array` 混用）
@@ -89,7 +91,7 @@
 ## 快速验证
 
 ```bash
-bash tools/verify.sh                                  # 期望 172 + 4 组断言
+bash tools/verify.sh                                  # 期望 172 + 14 组断言
 EXPECTED=80 bash tools/verify.sh examples/str_showcase.lux   # StringZilla 内建
 EXPECTED=140 bash tools/verify.sh examples/unroll_showcase.lux # @unroll 全展开
 EXPECTED=14 bash tools/verify.sh examples/auto_unroll_showcase.lux   # 自动 affine.for
@@ -104,7 +106,10 @@ EXPECTED=34 bash tools/verify.sh examples/array_ops_showcase.lux    # 数组+数
 EXPECTED=15 bash tools/verify.sh examples/array_reduce_showcase.lux # 数组归约 sum/mean
 EXPECTED=150 bash tools/verify.sh examples/array_slice_showcase.lux # 零拷贝切片 subview
 EXPECTED=100 bash tools/verify.sh examples/array_vector_showcase.lux # 向量化 vadd/vmul
+EXPECTED=100 bash tools/verify.sh examples/array_for_showcase.lux    # for x in Array<T>
+EXPECTED=4 bash tools/verify.sh examples/str_prefix_showcase.lux     # str.starts_with/ends_with
 bash tools/test-boundaries.sh                         # 四类边界，6/6
+bash tools/verify-gpu-dispatch.sh                     # GPU 阶段 1：PTX 注册/诊断/回落，4/4
 bash tools/bench-stringzilla.sh                       # StringZilla 吞吐基准
 java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \
   "$HOME/WorkBuddy/tmp/LumeLang/lumec.jar" \

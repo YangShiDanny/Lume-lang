@@ -67,6 +67,15 @@ if [ "$PLATFORM" = linux ] && \
   echo "官方 tarball 无 CAPI 静态库，改用 apt 库目录: $APT_LIBDIR"
   LIBDIR="$APT_LIBDIR"
 fi
+# macOS 的官方 tarball 同样不含 CAPI 静态库；Homebrew llvm@23 带全套 libMLIRCAPI*.a。
+if [ "$PLATFORM" = macos ] && \
+   [ -z "$(find "$LIBDIR" -maxdepth 1 -name 'libMLIRCAPI*.a' -print -quit 2>/dev/null)" ]; then
+  BREW_LIBDIR="$(brew --prefix llvm@23 2>/dev/null || true)/lib"
+  if [ -n "$(find "$BREW_LIBDIR" -maxdepth 1 -name 'libMLIRCAPI*.a' -print -quit 2>/dev/null)" ]; then
+    echo "官方 tarball 无 CAPI 静态库，改用 Homebrew llvm@23: $BREW_LIBDIR"
+    LIBDIR="$BREW_LIBDIR"
+  fi
+fi
 mapfile -t CAPI_LIBS < <(find "$LIBDIR" -maxdepth 1 \
   \( -name 'libMLIRCAPI*.a' -o -name 'libMLIRExecutionEngine*.a' \) -print | sort)
 if [ "${#CAPI_LIBS[@]}" -eq 0 ]; then

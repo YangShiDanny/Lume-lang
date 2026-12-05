@@ -1,0 +1,23 @@
+# str.starts_with / str.ends_with 端到端验收
+# 用 StringZilla equal 内核比较等长前/后缀切片，返回 bool。
+# 四个断言各 +1，合计 4；后两个用否定断言覆盖 false 分支。
+
+answer = () -> (r: i64):
+    pre1 = if str.starts_with("hello lume", "hello"):
+        1
+    else:
+        0
+    pre2 = if str.starts_with("hello lume", "lume"):
+        0
+    else:
+        1
+    suf1 = if str.ends_with("hello lume", "lume"):
+        1
+    else:
+        0
+    suf2 = if str.ends_with("hello lume", "hello"):
+        0
+    else:
+        1
+    r = pre1 + pre2 + suf1 + suf2
+    r

@@ -273,4 +273,38 @@ if [ -f "$VEC_SRC" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- 集合迭代：for x in Array<T>
+echo "=> 14. for x in Array<T> 集合迭代"
+FORARR_SRC="$ROOT/examples/array_for_showcase.lux"
+if [ -f "$FORARR_SRC" ]; then
+    FORARR_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$FORARR_SRC" --main answer --emit-only 2>/dev/null)
+    FORARR_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$FORARR_SRC" --main answer --out "$OUT/array_for" 2>/dev/null | tail -1)
+    FORARR_LOAD=$(echo "$FORARR_EMIT" | grep -c 'memref.load .*\[%i\]' || true)
+    if [ "$FORARR_VAL" = "100" ] && [ "$FORARR_LOAD" -ge 1 ]; then
+        echo "   [PASS] 数组集合迭代 (sum=100, 循环体内 memref.load)"
+    else
+        echo "   [FAIL] 数组迭代异常: value='$FORARR_VAL'" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- 前后缀匹配内建
+echo "=> 15. str.starts_with / str.ends_with（StringZilla equal 内核）"
+PREFIX_SRC="$ROOT/examples/str_prefix_showcase.lux"
+if [ -f "$PREFIX_SRC" ]; then
+    PREFIX_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$PREFIX_SRC" --main answer --emit-only 2>/dev/null)
+    PREFIX_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$PREFIX_SRC" --main answer --out "$OUT/str_prefix" 2>/dev/null | tail -1)
+    PREFIX_DECL=$(printf '%s' "$PREFIX_EMIT" | grep -c 'func.func private @lume_str_starts_with' || true)
+    if [ "$PREFIX_VAL" = "4" ] && [ "$PREFIX_DECL" -ge 1 ]; then
+        echo "   [PASS] str.starts_with/ends_with (结果=4, runtime 声明已生成)"
+    else
+        echo "   [FAIL] str.starts_with/ends_with 异常: value='$PREFIX_VAL' decl=$PREFIX_DECL" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

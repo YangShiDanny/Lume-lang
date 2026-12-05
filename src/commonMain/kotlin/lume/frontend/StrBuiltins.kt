@@ -21,6 +21,8 @@ object StrBuiltins {
         "count" to Spec("lume_str_count", 2, "i64"),
         "equal" to Spec("lume_str_equal", 2, "bool", "i32"),
         "compare" to Spec("lume_str_compare", 2, "i64", "i32"),
+        "starts_with" to Spec("lume_str_starts_with", 2, "bool", "i32"),
+        "ends_with" to Spec("lume_str_ends_with", 2, "bool", "i32"),
         "hash" to Spec("lume_str_hash", 2, "i64"),
         "bytesum" to Spec("lume_str_bytesum", 1, "i64"),
         "utf8_count" to Spec("lume_str_utf8_count", 1, "i64"),

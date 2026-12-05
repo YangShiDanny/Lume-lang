@@ -872,13 +872,20 @@ class MlirEmitter {
 
     private fun emitFor(e: ForExpr): Pair<String, String> {
         val range = e.iter as? RangeExpr
-            ?: throw MlirEmitException("for 目前只支持 Range 迭代")
+        // 数组迭代：把 Array<T> 当作 0..N 的循环，循环变量由 memref.load 现场取元素。
+        val arrayIter = if (range == null) {
+            val a = emitExpr(e.iter) ?: throw MlirEmitException("for 迭代目标没有值")
+            val parsed = parseArrayType(a.second)
+                ?: throw MlirEmitException("for 只支持 Range 或 Array 迭代，实际 ${a.second}")
+            a to parsed
+        } else null
         // @unroll 只对字面量边界生效：affine.for 要求边界是 affine 表达式，
         // 且 affine-loop-unroll 只有在 trip count 已知时才能完全展开。
         // 非常量边界静默退化成 scf.for，保持原有语义。
         val unroll = e.annotations.any { it.name == "unroll" }
-        val loLit = (range.from as? IntLit)?.value
-        val hiLit = (range.to as? IntLit)?.value?.let { if (range.inclusive) it + 1 else it }
+        val loLit = if (arrayIter == null) (range!!.from as? IntLit)?.value else 0L
+        val hiLit = if (arrayIter != null) arrayIter.second.first.toLong()
+        else (range!!.to as? IntLit)?.value?.let { if (range.inclusive) it + 1 else it }
         val trip = if (loLit != null && hiLit != null) hiLit - loLit else null
         // 常量边界默认走 affine.for，让 affine-loop-unroll / vectorize 能看见循环。
         // 但 pipeline 用 unroll-factor=-1 全展开，所以 trip count 超过 16 且无显式
@@ -891,8 +898,11 @@ class MlirEmitter {
             // 直接生成 index 类型常量，省掉 index_cast，让边界成为干净的 affine symbol。
             lo = constant(loLit.toString(), "index") to "index"
             hi = constant(hiLit.toString(), "index") to "index"
+        } else if (arrayIter != null) {
+            lo = constant("0", "index") to "index"
+            hi = constant("${arrayIter.second.first}", "index") to "index"
         } else {
-            lo = emitExpr(range.from) ?: throw MlirEmitException("Range 起点无效")
+            lo = emitExpr(range!!.from) ?: throw MlirEmitException("Range 起点无效")
             hi = emitExpr(range.to) ?: throw MlirEmitException("Range 终点无效")
             if (range.inclusive) {
                 val one = constant("1", hi.second)
@@ -932,7 +942,18 @@ class MlirEmitter {
         sb.appendLine("  $loopVar = arith.index_cast %i : index to i64")
 
         when (val pat = e.pattern) {
-            is VarPat -> { env[pat.name] = loopVar; varTypes[pat.name] = "i64" }
+            is VarPat -> {
+                if (arrayIter != null) {
+                    val elemTy = arrayIter.second.second
+                    val element = fresh()
+                    sb.appendLine("  $element = memref.load ${arrayIter.first.first}[%i] : ${arrayIter.first.second}")
+                    env[pat.name] = element
+                    varTypes[pat.name] = elemTy
+                } else {
+                    env[pat.name] = loopVar
+                    varTypes[pat.name] = "i64"
+                }
+            }
             is WildcardPat -> Unit
             else -> Unit
         }

@@ -103,6 +103,12 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     private val gpuActive: MethodHandle
     private val gpuRegister: MethodHandle
     private val gpuLaunch: MethodHandle
+    // 阶段 1 新增的 GPU dispatch 诊断 API：旧版 runtime 没有这些符号时保持 null，
+    // 避免启动即失败（CI 上可能复用预编译的 .so）。
+    private val gpuPtxCount: MethodHandle?
+    private val gpuApiReady: MethodHandle?
+    private val gpuSelftest: MethodHandle?
+    private val gpuRegisterPtx: MethodHandle?
     private val strFind: MethodHandle
     private val strRfind: MethodHandle
     private val strCount: MethodHandle
@@ -134,6 +140,10 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         gpuActive = down("lume_gpu_active_backend", INT)
         gpuRegister = down("lume_gpu_register_kernel", INT, PTR, PTR)
         gpuLaunch = down("lume_gpu_launch_i64", LONG, PTR, LONG, LONG, LONG, LONG, LONG)
+        gpuPtxCount = downOptional("lume_gpu_ptx_kernel_count", INT)
+        gpuApiReady = downOptional("lume_gpu_api_ready", INT, INT)
+        gpuSelftest = downOptional("lume_gpu_selftest", INT)
+        gpuRegisterPtx = downOptional("lume_gpu_register_kernel_ptx", INT, PTR, PTR)
         strFind = down("lume_str_find", LONG, PTR, LONG, PTR, LONG)
         strRfind = down("lume_str_rfind", LONG, PTR, LONG, PTR, LONG)
         strCount = down("lume_str_count", LONG, PTR, LONG, PTR, LONG)
@@ -171,6 +181,12 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
         val addr = lookup.find(name).orElseThrow { LumeRtException("运行时缺少符号 $name") }
         val descriptor = if (ret == null) FunctionDescriptor.ofVoid(*args) else FunctionDescriptor.of(ret, *args)
         return linker.downcallHandle(addr, descriptor)
+    }
+
+    /** 和 down() 相同，但符号缺失时返回 null 而不是让整个运行时启动失败。 */
+    private fun downOptional(name: String, ret: java.lang.foreign.MemoryLayout, vararg args: java.lang.foreign.MemoryLayout): MethodHandle? {
+        val addr = lookup.find(name).orElse(null) ?: return null
+        return linker.downcallHandle(addr, FunctionDescriptor.of(ret, *args))
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -339,6 +355,18 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
 
     fun launch(name: String, grid: Long, a0: Long, a1: Long, a2: Long, a3: Long): Long =
         invoke(gpuLaunch, cstr(name), grid, a0, a1, a2, a3) as Long
+
+    /** 注册设备侧 PTX（新 runtime 才有；返回 false 表示 runtime 或符号不支持）。 */
+    fun registerKernelPtx(name: String, ptx: String): Boolean =
+        gpuRegisterPtx?.let { (invoke(it, cstr(name), cstr(ptx)) as Int) == 0 } ?: false
+
+    fun gpuPtxKernels(): Int = gpuPtxCount?.let { invoke(it) as Int } ?: -1
+
+    /** index=0 是 CUDA 函数表完整性；false 表示没有 CUDA 或符号表不全。 */
+    fun gpuCudaApiReady(): Boolean = gpuApiReady?.let { (invoke(it, 0) as Int) != 0 } ?: false
+
+    /** 设备链路自检：0=PTX 加载/执行成功，3=无 CUDA，4=启动失败，-1=旧 runtime。 */
+    fun gpuSelftest(): Int = gpuSelftest?.let { invoke(it) as Int } ?: -1
 
     override fun close() {
         invoke(rtShutdown)

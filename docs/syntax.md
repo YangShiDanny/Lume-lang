@@ -185,10 +185,18 @@ squares = for x in 0..10:
     x * x
 ```
 
+```lume
+a = Array[10, 20, 30, 40]
+total = 0
+for x in a:
+    total = total + x        # x 绑定到 memref.load 取出的元素，循环变量类型 T
+```
+
 规则：
-- 迭代对象是 `Range`（`a..b`）或集合
-- `for` 是表达式，块尾值构成结果集合
-- 目前 Parser 解析 `Range`，集合迭代待实现
+- 迭代对象支持 `Range`（`a..b`）与 `Array<T>`
+- 数组迭代等价于 `for i in 0..N`，循环变量通过 `memref.load a[i]` 现场取元素，不做拷贝
+- 累加器语义：函数返回槽（或循环前绑定的同名变量）接到 `iter_args`，块尾值 yield
+- `@unroll` 与常量边界自动 `affine.for` 对数组迭代同样生效（数组长度编译期已知）
 
 ### 4.4 块表达式
 
@@ -388,7 +396,7 @@ struct Vec3:
 | 多语句函数 + 返回槽 | `f = (a: i64) -> (b: i64):` | ✅ |
 | `if` 表达式 | `if c:` / `else if` / `else:` | ✅ |
 | `match` 表达式 | `match x:` / `p => e` | ✅（穷尽性检查） |
-| `for` 表达式 | `for x in 0..10:` | ✅（仅 Range） |
+| `for` 表达式 | `for x in 0..10:` / `for x in Array[...]` | ✅（Range + Array） |
 | 调用 / 字段 / 索引 | `f(a).b[c]` | ✅（含数组 `memref.load`） |
 | `struct` | `struct T:` | ✅ |
 | 泛型类型语法 | `Array<f32>` | ✅（Array 已实现逐元素） |
@@ -515,6 +523,8 @@ last  = str.rfind("abcabc", "abc")          # 最后一次出现
 times = str.count("banana", "ana")          # 计数允许重叠
 same  = str.equal("lume", "lume")           # bool
 ord   = str.compare("abc", "abd")           # -1 / 0 / 1
+pre   = str.starts_with("hello lume", "hello")  # bool
+suf   = str.ends_with("hello lume", "lume")     # bool
 chars = str.utf8_count("你好")               # 码点数（不是字节数）
 h     = str.hash("lume", 0)                 # 第三参数是 seed
 sum   = str.bytesum("A")                    # 校验和
@@ -522,7 +532,7 @@ lower = str.to_lower("HeLLo")               # ASCII 小写 -> "hello"
 upper = str.to_upper("HeLLo")               # ASCII 大写 -> "HELLO"
 ```
 
-- 偏移/长度按**字节**计，返回 `i64`；`equal` 返回 `bool`，`compare` 返回 `i64`。
+- 偏移/长度按**字节**计，返回 `i64`；`equal / starts_with / ends_with` 返回 `bool`，`compare` 返回 `i64`。空前缀/后缀视为匹配，长于文本时返回 `false`。
 - `str` 内建只接受 `str` 类型参数；字符串字面量直接用全局数组长度，其他 `str` 值通过 `@lume_str_len` 取长度。
 - `to_lower/to_upper` 只做 ASCII（`A-Z/a-z`）转换；运行时把输入拷贝到 4 个轮换静态 buffer 后原地转换，返回指针仅在下一次转换前有效（非线程安全，与 `lume_rt_error` 同约定）。Unicode 大小写折叠仍是 WIP。
 - 实现位于 `core/native/lume_rt.zig`（`lume_str_*` C ABI）、`core/native/lume_stringzilla_shim.c`（StringZilla header-only serial/SWAR 内核）与 `core/native/vendor/stringzilla/`（v6 源码，含 SIMD dispatch）。

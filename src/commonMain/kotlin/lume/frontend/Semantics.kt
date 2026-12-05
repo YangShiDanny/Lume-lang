@@ -421,9 +421,19 @@ class SemanticAnalyzer {
                 }
             }
             val iterTy = infer(e.iter, env)
-            if (iterTy?.name != "Range") diags.error("for 只支持 Range 迭代，实际 $iterTy")
+            val elemTy = when (iterTy?.name) {
+                "Range" -> I64
+                "Array" -> iterTy.args.firstOrNull() ?: run {
+                    diags.error("数组迭代缺少元素类型")
+                    I64
+                }
+                else -> {
+                    diags.error("for 只支持 Range 或 Array 迭代，实际 $iterTy")
+                    I64
+                }
+            }
             val bodyEnv = LinkedHashMap(env)
-            bindPattern(e.pattern, I64, bodyEnv)
+            bindPattern(e.pattern, elemTy, bodyEnv)
             checkBlock(e.body, bodyEnv)
             I64
         }

@@ -25,9 +25,10 @@ Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生�
 | 错误 | `lume_rt_error` | 见 §5 缓冲区生命周期 |
 | FFI | `lume_ffi_open/sym/bind/call/close` | bind 一次、call 多次；`argc` 上限 8 |
 | 数学 | `lume_math_{sin,cos,tan,exp,log,sqrt,pow}_exact` 及 `_fast` / `_batch` | exact 走系统 libm；fast 走 LLVM 内建，约 1 ULP；batch 为显式 4 路 |
-| 字符串 | `lume_str_find/rfind/count/equal/compare/hash/bytesum/utf8_count/lower_ascii/upper_ascii/to_lower/to_upper/len/caps/version` | 长度显式传入，不依赖 NUL；未找到返回 `-1`（i64） |
+| 字符串 | `lume_str_find/rfind/count/equal/compare/starts_with/ends_with/hash/bytesum/utf8_count/lower_ascii/upper_ascii/to_lower/to_upper/len/caps/version` | 长度显式传入，不依赖 NUL；未找到返回 `-1`（i64）；`starts_with/ends_with` 空模式返回 1、超长返回 0 |
 | 日志 | `lume_log_set_callback` / `lume_log` / `lume_log_dropped_count` | 热路径只编码不格式化；回调在后台线程；环满丢事件并计数 |
 | GPU | `lume_gpu_backend_count/kind/name/active_backend/register_kernel/launch_i64` | CUDA → oneAPI → Vulkan 探测；无库回落到 CPU kernel |
+| GPU 设备（扩展面，阶段 1） | `lume_gpu_register_kernel_ptx / ptx_kernel_count / api_ready / selftest` | 注册 PTX 后 CUDA ready 时才真发射；缺符号时宿主应回落到 CPU，不得视为致命错误 |
 
 `lume_value` 是跨 FFI 的唯一值容器：`kind` 区分 `VOID/I64/F64/PTR`，`bits` 用 64 位承载
 整数或浮点位模式。这样避免 C 联合体在不同 ABI 下的对齐差异。
@@ -42,7 +43,8 @@ Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生�
 - 新增的 `lume_*` 函数不影响已有调用方；宿主可用 `dlsym` 探测后选择性使用。
 
 `--runtime-info --json` 是宿主探测能力面的推荐入口，`gpu_search` 固定为
-`["cuda","oneapi","vulkan"]` 顺序。
+`["cuda","oneapi","vulkan"]` 顺序；阶段 1 新增 `gpu_cuda_api_ready`（bool）与
+`gpu_ptx_kernels`（int，旧 runtime 为 -1）两个字段。
 
 ## 4. 线程与所有权规则
 
@@ -55,6 +57,11 @@ Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生�
   （4 槽 × 4096 字节，非线程安全），在下一次转换调用或 4 次回绕后失效；调用方不得保存或释放。
 - 所有 `const char*` 输入只在调用期间有效；运行时不会持有传入指针。
 - GPU kernel 统一签名 `int64_t(int64_t,int64_t,int64_t,int64_t)`；f32/f64 按位模式传入。
+- `lume_gpu_register_kernel_ptx(name, ptx)` 复制两份字符串；PTX 的 `.entry` 名固定为
+  `lume_kernel`，参数 `(.param .u64 p_out, .param .u64 p_a0..p_a3)`，结果写入 `p_out`
+  指向的 64 位 device 槽。见 `docs/gpu-codegen-plan.md` 阶段 1。
+- `lume_gpu_selftest()` 无 CUDA / 函数表不全返回 `unsupported(3)`，PTX 链路跑通返回
+  `ok(0)`；自检使用固定 PTX（10+20+30+40=100），不触碰用户 kernel 注册表。
 
 ## 5. `lume_rt_error()` 缓冲区生命周期（重点）
 

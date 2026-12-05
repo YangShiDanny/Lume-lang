@@ -46,7 +46,9 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libffi-dev build-essential bsdtar
+          # bsdtar 在 Ubuntu 26.04 已无此包名；fetch-mlir-capi.sh 只用 ar + tar --zstd，
+          # 不需要 bsdtar。保留 libarchive-tools 仅为 setup-mlir.sh 的本地路径兜底。
+          sudo apt-get install -y clang libffi-dev build-essential libarchive-tools
 
       - name: Prepare MLIR CAPI static libs (Linux)
         if: matrix.os == 'ubuntu-latest'
@@ -57,7 +59,9 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: matrix.os == 'macos-latest'
-        run: brew install libffi
+        # 官方 LLVM tarball 不含 libMLIRCAPI*.a；brew 的 llvm@23 带全套 CAPI 静态库，
+        # build-native-libs.sh 会自动优先使用它。
+        run: brew install libffi llvm@23
 
       - name: Install MSYS2 toolchain (Windows)
         if: matrix.os == 'windows-latest'
@@ -65,10 +69,12 @@ jobs:
         with:
           msystem: UCRT64
           update: true
+          # MSYS2 UCRT64 没有 zig 包；build-native-libs.ps1 自己从 gh-proxy 下载
+          # Zig 0.17.1 zip，这里只装 GCC/libffi/Clang（链接 MLIR CAPI 用 clang++）。
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-libffi
-            mingw-w64-ucrt-x86_64-zig
+            mingw-w64-ucrt-x86_64-clang
 
       - name: Build native libraries (Linux/macOS)
         if: matrix.os != 'windows-latest'

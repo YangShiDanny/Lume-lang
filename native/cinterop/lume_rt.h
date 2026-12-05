@@ -77,6 +77,12 @@ int32_t lume_gpu_register_kernel(const char *name, lume_kernel_fn fn);
 int64_t lume_gpu_launch_i64(const char *name, int64_t grid,
                             int64_t a0, int64_t a1, int64_t a2, int64_t a3);
 
+/* GPU 阶段 1：PTX 设备 dispatch 骨架（新 runtime 才有；旧版 .so 不含这些符号）。 */
+int32_t lume_gpu_register_kernel_ptx(const char *name, const char *ptx);
+int32_t lume_gpu_ptx_kernel_count(void);
+int32_t lume_gpu_api_ready(int32_t index);
+int32_t lume_gpu_selftest(void);
+
 void lume_runtime_init(void);
 
 #endif

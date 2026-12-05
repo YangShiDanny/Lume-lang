@@ -1,0 +1,9 @@
+# 集合迭代：for x in Array<T>（当前仅 Range 可用）
+# 循环变量绑定到 memref.load 取出的元素，累加器语义不变。
+# 期望 answer() == 100 (10+20+30+40)
+answer = () -> (total: i64):
+    a = Array[10, 20, 30, 40]
+    total = 0
+    for x in a:
+        total = total + x
+    total

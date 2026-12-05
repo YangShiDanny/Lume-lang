@@ -217,6 +217,14 @@ class LumeRt(val libraryPath: String) : AutoCloseable {
     fun launch(name: String, grid: Long, a0: Long, a1: Long, a2: Long, a3: Long): Long =
         memScoped { lume_gpu_launch_i64(name.cstr, grid, a0, a1, a2, a3) }
 
+    fun registerKernelPtx(name: String, ptx: String): Boolean = memScoped {
+        lume_gpu_register_kernel_ptx(name.cstr, ptx.cstr) == 0
+    }
+
+    fun gpuPtxKernels(): Int = lume_gpu_ptx_kernel_count()
+    fun gpuCudaApiReady(): Boolean = lume_gpu_api_ready(0) != 0
+    fun gpuSelftest(): Int = lume_gpu_selftest()
+
     override fun close() {
         if (started) {
             lume_rt_shutdown()

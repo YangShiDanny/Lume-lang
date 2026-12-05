@@ -99,6 +99,8 @@ fun main(args: Array<String>) {
                             append("\"gpu_search\":[\"cuda\",\"oneapi\",\"vulkan\"],")
                             append("\"gpu_found\":").append(jsonString(found)).append(',')
                             append("\"gpu_active\":").append(jsonString(active)).append(',')
+                            append("\"gpu_cuda_api_ready\":").append(rt.gpuCudaApiReady()).append(',')
+                            append("\"gpu_ptx_kernels\":").append(rt.gpuPtxKernels()).append(',')
                             append("\"stringzilla\":").append(jsonString(szVersion)).append(',')
                             append("\"stringzilla_caps\":\"0x").append(szCaps.toString(16)).append("\",")
                             append("\"math_sin_0_5\":").append(sin05).append(',')

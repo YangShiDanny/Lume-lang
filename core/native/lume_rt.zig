@@ -431,6 +431,23 @@ export fn lume_str_equal(a: [*]const u8, a_len: usize, b: [*]const u8, b_len: us
     return if (strOk(status) and equal != 0) 1 else 0;
 }
 
+/// 前缀/后缀匹配：用 StringZilla equal 内核比较等长切片，短串长于长串时直接 false。
+export fn lume_str_starts_with(text: [*]const u8, text_len: usize, prefix: [*]const u8, prefix_len: usize) c_int {
+    if (prefix_len > text_len) return 0;
+    if (prefix_len == 0) return 1;
+    var equal: SzBool = 0;
+    const status = lume_sz_equal_best(text, prefix, prefix_len, &equal, str_caps, null);
+    return if (strOk(status) and equal != 0) 1 else 0;
+}
+
+export fn lume_str_ends_with(text: [*]const u8, text_len: usize, suffix: [*]const u8, suffix_len: usize) c_int {
+    if (suffix_len > text_len) return 0;
+    if (suffix_len == 0) return 1;
+    var equal: SzBool = 0;
+    const status = lume_sz_equal_best(text + (text_len - suffix_len), suffix, suffix_len, &equal, str_caps, null);
+    return if (strOk(status) and equal != 0) 1 else 0;
+}
+
 export fn lume_str_compare(a: [*]const u8, a_len: usize, b: [*]const u8, b_len: usize) c_int {
     var order: SzOrdering = 0;
     const status = lume_sz_order_best(a, a_len, b, b_len, &order, str_caps, null);
@@ -610,11 +627,42 @@ fn logConsumer() void {
 
 // ---------------------------------------------------------------- GPU：按 CUDA -> oneAPI -> Vulkan 探测
 
+/// CUDA Driver API 函数表（阶段 1：只解析 launch 必需的最小集合）。
+/// 每个字段都是 optional：解析失败的 symbol 保持 null，整个表 ready() 才走设备路径。
+const CudaApi = struct {
+    module_load_data: ?*const fn (*?*anyopaque, ?*const anyopaque) callconv(.c) c_int = null,
+    module_get_function: ?*const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int = null,
+    module_unload: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    mem_alloc: ?*const fn (*?*anyopaque, usize) callconv(.c) c_int = null,
+    mem_free: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    memcpy_dtoh: ?*const fn (?*anyopaque, ?*anyopaque, usize) callconv(.c) c_int = null,
+    launch_kernel: ?*const fn (
+        ?*anyopaque, // CUfunction
+        c_uint, c_uint, c_uint, // gridDim X/Y/Z
+        c_uint, c_uint, c_uint, // blockDim X/Y/Z
+        c_uint, // sharedMemBytes
+        ?*anyopaque, // CUstream
+        ?[*]?*anyopaque, // kernelParams (void**)
+        ?*anyopaque, // extra
+    ) callconv(.c) c_int = null,
+
+    fn ready(self: *const CudaApi) bool {
+        return self.module_load_data != null and
+            self.module_get_function != null and
+            self.module_unload != null and
+            self.mem_alloc != null and
+            self.mem_free != null and
+            self.memcpy_dtoh != null and
+            self.launch_kernel != null;
+    }
+};
+
 const BackendInfo = struct {
     kind: Backend,
     name: []const u8,
     lib_name: []const u8,
     holder: ?*LibHandle = null,
+    cuda_api: CudaApi = .{},
 };
 
 var gpu_backends: [3]BackendInfo = .{
@@ -643,6 +691,41 @@ fn probeBackend(i: usize) bool {
                     var n: c_int = 0;
                     ok = f(&n) == 0;
                 }
+            }
+            if (ok) {
+                // 探测成功后再解析 launch 必需的最小函数表；缺任一符号都不算 ready，
+                // launch 时会安全回落到 CPU。
+                const api = &info.cuda_api;
+                api.module_load_data = holder.lib.lookup(
+                    *const fn (*?*anyopaque, ?*const anyopaque) callconv(.c) c_int,
+                    "cuModuleLoadData",
+                );
+                api.module_get_function = holder.lib.lookup(
+                    *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int,
+                    "cuModuleGetFunction",
+                );
+                api.module_unload = holder.lib.lookup(
+                    *const fn (?*anyopaque) callconv(.c) c_int,
+                    "cuModuleUnload",
+                );
+                api.mem_alloc = holder.lib.lookup(
+                    *const fn (*?*anyopaque, usize) callconv(.c) c_int,
+                    "cuMemAlloc",
+                );
+                api.mem_free = holder.lib.lookup(
+                    *const fn (?*anyopaque) callconv(.c) c_int,
+                    "cuMemFree",
+                );
+                api.memcpy_dtoh = holder.lib.lookup(
+                    *const fn (?*anyopaque, ?*anyopaque, usize) callconv(.c) c_int,
+                    "cuMemcpyDtoH",
+                );
+                api.launch_kernel = holder.lib.lookup(
+                    *const fn (?*anyopaque, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
+                        c_uint, ?*anyopaque, ?[*]?*anyopaque, ?*anyopaque) callconv(.c) c_int,
+                    "cuLaunchKernel",
+                );
+                if (!api.ready()) emitEvent(.warn, "lume.gpu", "cuda API table incomplete, will fall back");
             }
         },
         .oneapi => {
@@ -732,6 +815,9 @@ export fn lume_gpu_active_backend() Backend {
 }
 
 var kernels: ?std.StringHashMap(KernelFn) = null;
+/// 阶段 1 的 PTX 注册表：key = kernel 名，value = NUL 结尾之前的 PTX 文本。
+/// 只有注册了 PTX 且 CUDA API 表 ready 时才走设备路径，否则保持 CPU 回落语义。
+var kernel_ptx: ?std.StringHashMap([]const u8) = null;
 
 export fn lume_gpu_register_kernel(name: [*:0]const u8, fn_ptr: KernelFn) c_int {
     if (kernels == null) kernels = std.StringHashMap(KernelFn).init(allocator);
@@ -739,8 +825,120 @@ export fn lume_gpu_register_kernel(name: [*:0]const u8, fn_ptr: KernelFn) c_int 
     return @intFromEnum(Status.ok);
 }
 
+/// 注册设备侧 PTX。字符串会被复制，调用方释放缓冲区后仍然有效。
+/// PTX 里的 .entry 名必须是 `lume_kernel`，签名固定为
+///   (.param .u64 p_out, .param .u64 p_a0, .param .u64 p_a1,
+///    .param .u64 p_a2, .param .u64 p_a3)
+/// kernel 把结果写入 p_out 指向的 64 位槽（阶段 3 会扩展成 buffer 参数）。
+export fn lume_gpu_register_kernel_ptx(name: [*:0]const u8, ptx: [*:0]const u8) c_int {
+    if (kernel_ptx == null) kernel_ptx = std.StringHashMap([]const u8).init(allocator);
+    const n = allocator.dupe(u8, std.mem.span(name)) catch return @intFromEnum(Status.internal);
+    const p = allocator.dupe(u8, std.mem.span(ptx)) catch return @intFromEnum(Status.internal);
+    kernel_ptx.?.put(n, p) catch return @intFromEnum(Status.internal);
+    return @intFromEnum(Status.ok);
+}
+
+/// 诊断用：已注册的 PTX kernel 数（沙箱无 GPU 也能验证注册链路）。
+export fn lume_gpu_ptx_kernel_count() c_int {
+    if (kernel_ptx) |t| return @intCast(t.count());
+    return 0;
+}
+
+/// 诊断用：index=0 表示 CUDA 函数表是否完整解析。
+export fn lume_gpu_api_ready(index: c_int) c_int {
+    if (index != 0) return 0;
+    return if (gpu_backends[0].cuda_api.ready()) 1 else 0;
+}
+
+fn gpuActiveIndex() ?usize {
+    for (0..3) |i| if (gpu_available[i]) return i;
+    return null;
+}
+
+/// 用固定 PTX 模板打通 CUDA 链路：加载 PTX -> 取 kernel -> 分配输出槽 ->
+/// cuLaunchKernel -> 读回结果。任何一步失败返回 null，由调用方回落 CPU。
+fn launchCuda(api: *const CudaApi, ptx: []const u8, grid: i64, args: [4]i64) ?i64 {
+    if (!api.ready()) return null;
+
+    // cuModuleLoadData 接受 PTX 文本；CUDA Driver 自己 JIT，不需要 ptxas。
+    const image = allocator.alloc(u8, ptx.len + 1) catch return null;
+    defer allocator.free(image);
+    @memcpy(image[0..ptx.len], ptx);
+    image[ptx.len] = 0;
+
+    var module: ?*anyopaque = null;
+    if (api.module_load_data.?(&module, @ptrCast(image.ptr)) != 0) return null;
+    defer _ = api.module_unload.?(module);
+
+    var func: ?*anyopaque = null;
+    if (api.module_get_function.?(&func, module, "lume_kernel") != 0) return null;
+
+    var out_dev: ?*anyopaque = null;
+    if (api.mem_alloc.?(&out_dev, 8) != 0) return null;
+    defer _ = api.mem_free.?(out_dev);
+
+    var vals = [4]u64{
+        @bitCast(args[0]), @bitCast(args[1]), @bitCast(args[2]), @bitCast(args[3]),
+    };
+    // kernelParams 的每个元素都是「指向参数值的指针」；第一个参数指向输出槽的
+    // device 指针，其余指向标量值。PTX 侧用 ld.param 读取。
+    var params = [5]?*anyopaque{
+        @ptrCast(&out_dev),
+        @ptrCast(&vals[0]), @ptrCast(&vals[1]), @ptrCast(&vals[2]), @ptrCast(&vals[3]),
+    };
+    const param_ptr: [*]?*anyopaque = @ptrCast(&params);
+    const g: c_uint = if (grid > 0 and grid <= 0xFFFFFFFF) @intCast(grid) else 1;
+    if (api.launch_kernel.?(func, g, 1, 1, 1, 1, 1, 0, null, param_ptr, null) != 0) return null;
+
+    var result: u64 = 0;
+    if (api.memcpy_dtoh.?(@ptrCast(&result), out_dev, 8) != 0) return null;
+    return @bitCast(result);
+}
+
+/// 自检 PTX：result = a0 + a1 + a2 + a3，用于在没有真 kernel 时验证链路。
+const SELFTEST_PTX =
+    \\.version 8.0
+    \\.target sm_80
+    \\.address_size 64
+    \\
+    \\.visible .entry lume_kernel(
+    \\    .param .u64 p_out,
+    \\    .param .u64 p_a0,
+    \\    .param .u64 p_a1,
+    \\    .param .u64 p_a2,
+    \\    .param .u64 p_a3
+    \\)
+    \\{
+    \\    .reg .u64 %r<4>;
+    \\    ld.param.u64 %r0, [p_out];
+    \\    ld.param.u64 %r1, [p_a0];
+    \\    ld.param.u64 %r2, [p_a1];
+    \\    ld.param.u64 %r3, [p_a2];
+    \\    add.u64 %r1, %r1, %r2;
+    \\    add.u64 %r1, %r1, %r3;
+    \\    ld.param.u64 %r2, [p_a3];
+    \\    add.u64 %r1, %r1, %r2;
+    \\    st.global.u64 [%r0], %r1;
+    \\    ret;
+    \\}
+;
+
+/// 设备链路自检：10+20+30+40 应得 100。无 CUDA / 函数表不全返回 unsupported。
+export fn lume_gpu_selftest() c_int {
+    const i = gpuActiveIndex() orelse return @intFromEnum(Status.unsupported);
+    if (gpu_backends[i].kind != .cuda) return @intFromEnum(Status.unsupported);
+    const api = &gpu_backends[i].cuda_api;
+    if (!api.ready()) return @intFromEnum(Status.unsupported);
+    const r = launchCuda(api, SELFTEST_PTX, 1, .{ 10, 20, 30, 40 }) orelse {
+        setError("cuda selftest launch failed", .{});
+        return @intFromEnum(Status.internal);
+    };
+    return if (r == 100) @intFromEnum(Status.ok) else @intFromEnum(Status.internal);
+}
+
 /// 统一的 GPU 运算入口：后端无关的语法最终都落到这里。
-/// grid / a0..a3 为标量参数；无可用 GPU 库时自动 CPU 回落到同一个 kernel。
+/// 阶段 1 分发规则：注册了 PTX 且当前 CUDA API ready -> 真设备 launch；
+/// 其余情况（含 Vulkan/oneAPI、未注册 PTX、launch 失败）一律 CPU 回落。
 export fn lume_gpu_launch_i64(name: [*:0]const u8, grid: i64, a0: i64, a1: i64, a2: i64, a3: i64) i64 {
     const n = std.mem.span(name);
     const fn_ptr = if (kernels) |k| k.get(n) orelse {
@@ -750,12 +948,26 @@ export fn lume_gpu_launch_i64(name: [*:0]const u8, grid: i64, a0: i64, a1: i64, 
         setError("kernel not registered: {s}", .{n});
         return 0;
     };
+
+    // 只有 CUDA 真正 ready 且该 kernel 注册过 PTX 才尝试设备路径。
+    if (gpu_backends[0].holder != null and gpu_backends[0].cuda_api.ready()) {
+        if (kernel_ptx) |table| {
+            if (table.get(n)) |ptx| {
+                if (launchCuda(&gpu_backends[0].cuda_api, ptx, grid, .{ a0, a1, a2, a3 })) |r| {
+                    emitEvent(.debug, "lume.gpu", "CUDA device launch");
+                    return r;
+                }
+                emitEvent(.warn, "lume.gpu", "CUDA launch failed, CPU fallback");
+                setError("CUDA launch failed for {s}, CPU fallback", .{n});
+            }
+        }
+    }
+
     const backend = lume_gpu_active_backend();
     if (backend == .none) {
         emitEvent(.debug, "lume.gpu", "no GPU backend, CPU fallback");
     } else {
-        emitEvent(.debug, "lume.gpu", "dispatching");
+        emitEvent(.debug, "lume.gpu", "no device PTX, CPU fallback");
     }
-    _ = grid;
     return fn_ptr(a0, a1, a2, a3);
 }
