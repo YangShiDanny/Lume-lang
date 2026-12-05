@@ -62,10 +62,14 @@ class MlirC(private val libraryPath: String) : AutoCloseable {
         // 这里只放 pass 元素，不能再包一层 builtin.module(...)。
 const val LOWER_PIPELINE =
     // @unroll 生成的 affine.for 先全展开，再降级回 scf；无 affine.for 时这两个 pass 是 no-op。
+    // 阶段三：融合相邻 linalg 逐元素 op；向量化由 emitter 直接发 vector.* 完成。
+    "func.func(linalg-fuse-elementwise-ops)," +
     "func.func(affine-loop-unroll{unroll-factor=-1})," +
         "lower-affine," +
         // linalg.generic（数组逐元素运算）降级成 scf.for，必须在 convert-scf-to-cf 之前。
         "convert-linalg-to-loops," +
+        // 向量化产生的 vector.* op 必须先降到 LLVM/scf，否则 finalize 阶段会残留 unrealized cast。
+        "convert-vector-to-llvm," +
         "convert-scf-to-cf," +
                 "convert-arith-to-llvm," +
                 "convert-cf-to-llvm," +

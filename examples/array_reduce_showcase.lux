@@ -1,0 +1,8 @@
+# 类 NumPy 阶段二：全数组归约（linalg.generic reduction iterator）
+answer = () -> (r: i64):
+    a = Array[1, 2, 3, 4]
+    s = array.sum(a)          # 10，reduction 到 0D memref 再 load
+    f = Array[1.0, 2.0, 3.0, 4.0]
+    m = array.mean(f)         # 2.5，整数/浮点统一返回 f64
+    r = s + 5                 # 15
+    r

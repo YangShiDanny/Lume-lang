@@ -1,0 +1,6 @@
+# 类 NumPy 阶段二：a[l:r] 零拷贝切片（memref.subview，只改 offset/size/stride）
+answer = () -> (r: i64):
+    a = Array[10, 20, 30, 40, 50]
+    s = a[1:4]                # [20, 30, 40]，不拷贝元素
+    r = s[0] + s[2] + array.sum(s)  # 20 + 40 + 90 = 150
+    r

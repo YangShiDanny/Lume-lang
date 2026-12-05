@@ -1,0 +1,9 @@
+# 类 NumPy 阶段三：向量化逐元素运算（vector.transfer_read/write 直发）
+# 暴力枚举式的逐元素组合：先加后乘再归约，全部走 4 宽向量指令。
+answer = () -> (r: i64):
+    a = Array[1, 2, 3, 4]
+    b = Array[5, 6, 7, 8]
+    c = array.vadd(a, b)      # [6, 8, 10, 12]
+    d = array.vmul(c, a)      # [6, 16, 30, 48]
+    r = array.sum(d)          # 100
+    r

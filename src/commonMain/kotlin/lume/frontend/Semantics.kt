@@ -48,6 +48,10 @@ class SemanticAnalyzer {
             "println" to emptySet<String>(),
             "read_file" to setOf("io"),
             "thread_id" to setOf("gpu"),
+            "array.sum" to emptySet<String>(),
+            "array.mean" to emptySet<String>(),
+            "array.vadd" to emptySet<String>(),
+            "array.vmul" to emptySet<String>(),
         )
     }
 
@@ -271,12 +275,32 @@ class SemanticAnalyzer {
 
         is Call -> {
             val strSpec = StrBuiltins.of(e)
+            val reduce = ArrayBuiltins.of(e)
+            val vectorOp = ArrayBuiltins.vectorOp(e)
             if (strSpec != null) {
                 if (e.args.size != strSpec.arity) {
                     diags.error("str 内建需要 ${strSpec.arity} 个参数，实际 ${e.args.size} 个")
                 }
                 e.args.forEach { infer(it, env) }
                 TypeRef(strSpec.result)
+            } else if (reduce != null) {
+                // 全数组归约：sum 返回元素类型，mean 统一返回 f64。
+                if (e.args.size != 1) diags.error("array.$reduce 需要 1 个数组参数，实际 ${e.args.size} 个")
+                val argTy = e.args.firstOrNull()?.let { infer(it, env) }
+                val elem = if (argTy?.name == "Array") argTy.args.firstOrNull() else null
+                if (elem == null) diags.error("array.$reduce 只接受 Array<T>，实际 $argTy")
+                if (reduce == "mean") TypeRef("f64") else elem
+            } else if (vectorOp != null) {
+                // 向量化逐元素运算：两侧必须等长同元素类型的数组，结果仍是数组。
+                if (e.args.size != 2) diags.error("array.$vectorOp 需要 2 个数组参数，实际 ${e.args.size} 个")
+                val l = e.args.getOrNull(0)?.let { infer(it, env) }
+                val r = e.args.getOrNull(1)?.let { infer(it, env) }
+                if (l?.name != "Array" || r?.name != "Array") {
+                    diags.error("array.$vectorOp 只接受两个 Array<T>，实际 $l / $r")
+                } else if (l.args.firstOrNull() != r.args.firstOrNull()) {
+                    diags.error("array.$vectorOp 元素类型不一致：$l / $r")
+                }
+                l
             } else {
                 val name = (e.callee as? Ident)?.name
                 if (name == null) {
@@ -324,6 +348,21 @@ class SemanticAnalyzer {
                 targetTy?.name == "Ptr" || targetTy?.name == "Array" -> targetTy.args.firstOrNull()
                 else -> { diags.error("索引操作需要 Ptr<T> 或 Array<T>，实际 $targetTy"); null }
             }
+        }
+
+        is Slice -> {
+            val targetTy = infer(e.target, env)
+            val fromTy = infer(e.from, env)
+            val toTy = infer(e.to, env)
+            if (targetTy?.name != "Array") {
+                diags.error("切片操作需要 Array<T>，实际 $targetTy")
+            }
+            listOf(fromTy, toTy).forEachIndexed { i, ty ->
+                if (ty != null && !isNumeric(ty)) {
+                    diags.error("切片第 ${i + 1} 个边界需要整数，实际 $ty")
+                }
+            }
+            targetTy
         }
 
         is Field -> {
@@ -503,6 +542,7 @@ class SemanticAnalyzer {
             is BinaryOp -> { collectEffects(e.lhs, out); collectEffects(e.rhs, out) }
             is UnaryOp -> collectEffects(e.operand, out)
             is Index -> { collectEffects(e.target, out); collectEffects(e.index, out) }
+            is Slice -> { collectEffects(e.target, out); collectEffects(e.from, out); collectEffects(e.to, out) }
             is Field -> collectEffects(e.target, out)
             is StructInit -> e.fields.forEach { collectEffects(it.second, out) }
             is ArrayLit -> e.elements.forEach { collectEffects(it, out) }

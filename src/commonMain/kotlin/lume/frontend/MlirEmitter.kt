@@ -93,7 +93,8 @@ class MlirEmitter {
 
     /** 从 memref<NxT> 解析 (N, T)；非数组返回 null。 */
     private fun parseArrayType(ty: String): Pair<Int, String>? {
-        val m = Regex("memref<(\\d+)x([^>]+)>").matchEntire(ty) ?: return null
+        // 兼容 subview 带 layout 的类型：memref<3xi64, strided<[1], offset: 1>>
+        val m = Regex("memref<(\\d+)x([^>,]+)(?:,\\s*strided<[^>]*>)?>").matchEntire(ty) ?: return null
         return m.groupValues[1].toInt() to m.groupValues[2]
     }
 
@@ -325,6 +326,7 @@ class MlirEmitter {
         is Call -> emitCall(e)
         is GpuCall -> emitGpuCall(e)
         is Index -> emitIndex(e)
+        is Slice -> emitSlice(e)
         is Field -> emitField(e)
         is StructInit -> emitStructInit(e)
         is BlockExpr -> emitBlockValue(e.block)
@@ -503,9 +505,48 @@ class MlirEmitter {
         return out to outTy
     }
 
+    /**
+     * 阶段三：array.vadd/vmul(a, b) -> vector.transfer_read + arith.* on vector + transfer_write。
+     * 整条向量宽度等于编译期数组长度，由 pipeline 的 convert-vector-to-llvm 降级。
+     */
+    private fun emitVectorBinary(op: String, e: Call): Pair<String, String> {
+        if (e.args.size != 2) throw MlirEmitException("array.$op 需要 2 个数组参数")
+        val a = emitExpr(e.args[0]) ?: throw MlirEmitException("array.$op 左数组没有值")
+        val b = emitExpr(e.args[1]) ?: throw MlirEmitException("array.$op 右数组没有值")
+        val arrA = parseArrayType(a.second) ?: throw MlirEmitException("array.$op 左参数必须是数组")
+        val arrB = parseArrayType(b.second) ?: throw MlirEmitException("array.$op 右参数必须是数组")
+        val (n, elemTy) = arrA
+        if (arrB.first != n || arrB.second != elemTy) {
+            throw MlirEmitException("array.$op 要求等长同元素类型：$n x $elemTy / ${arrB.first} x ${arrB.second}")
+        }
+        val vecTy = "vector<${n}x$elemTy>"
+        val outTy = arrayType(n, elemTy)
+        val out = fresh()
+        val zero = constant(if (isFloat(elemTy)) "0.0" else "0", elemTy)
+        val c0 = constant("0", "index")
+        sb.appendLine("  $out = memref.alloca() : $outTy")
+        val va = fresh()
+        val vb = fresh()
+        sb.appendLine("  $va = vector.transfer_read ${a.first}[$c0], $zero : ${a.second}, $vecTy")
+        sb.appendLine("  $vb = vector.transfer_read ${b.first}[$c0], $zero : ${b.second}, $vecTy")
+        val vr = fresh()
+        val arithOp = when (op) {
+            "vadd" -> if (isFloat(elemTy)) "addf" else "addi"
+            "vmul" -> if (isFloat(elemTy)) "mulf" else "muli"
+            else -> throw MlirEmitException("未知向量运算: $op")
+        }
+        sb.appendLine("  $vr = arith.$arithOp $va, $vb : $vecTy")
+        sb.appendLine("  vector.transfer_write $vr, $out[$c0] : $vecTy, $outTy")
+        return out to outTy
+    }
+
     private fun emitCall(e: Call): Pair<String, String>? {
         val strSpec = StrBuiltins.of(e)
         if (strSpec != null) return emitStrCall(e, strSpec)
+        val reduce = ArrayBuiltins.of(e)
+        if (reduce != null) return emitArrayReduce("array.$reduce", e)
+        val vectorOp = ArrayBuiltins.vectorOp(e)
+        if (vectorOp != null) return emitVectorBinary(vectorOp, e)
         val name = (e.callee as? Ident)?.name
             ?: throw MlirEmitException("只支持直接调用具名函数")
         if (name == "println") {
@@ -669,6 +710,69 @@ class MlirEmitter {
         val v = fresh()
         sb.appendLine("  $v = llvm.load ${target.first} : !llvm.ptr -> $elemTy")
         return v to elemTy
+    }
+
+    /**
+     * a[l:r] -> memref.subview，只改 offset/size/stride，不拷贝元素。
+     * 阶段二要求边界为整数字面量，使结果 memref 的静态形状可在编译期确定。
+     */
+    private fun emitSlice(e: Slice): Pair<String, String> {
+        val target = emitExpr(e.target) ?: throw MlirEmitException("切片目标没有值")
+        val arr = parseArrayType(target.second)
+            ?: throw MlirEmitException("切片目标必须是数组，实际 ${target.second}")
+        val from = e.from as? IntLit ?: throw MlirEmitException("切片下界必须是整数字面量")
+        val to = e.to as? IntLit ?: throw MlirEmitException("切片上界必须是整数字面量")
+        val lo = from.value.toInt()
+        val hi = to.value.toInt()
+        if (lo < 0 || hi > arr.first || lo >= hi) {
+            throw MlirEmitException("切片越界或空区间：[${lo}:${hi}] 超出长度 ${arr.first}")
+        }
+        val size = hi - lo
+        val outTy = "memref<${size}x${arr.second}, strided<[1], offset: $lo>>"
+        // 静态 offset/size/stride 必须写成整数属性；写成 SSA 会让结果类型变成动态 memref<?xT>。
+        val v = fresh()
+        sb.appendLine("  $v = memref.subview ${target.first}[$lo] [$size] [1] : ${target.second} to $outTy")
+        return v to outTy
+    }
+
+    /**
+     * array.sum / array.mean -> linalg.generic reduction iterator，零拷贝读取源数组。
+     * sum 返回元素类型；mean 把整数和转为 f64 后除以元素个数。
+     */
+    private fun emitArrayReduce(name: String, e: Call): Pair<String, String> {
+        val arg = e.args.firstOrNull() ?: throw MlirEmitException("$name 需要 1 个数组参数")
+        val a = emitExpr(arg) ?: throw MlirEmitException("$name 的数组参数没有值")
+        val arr = parseArrayType(a.second)
+            ?: throw MlirEmitException("$name 只接受数组，实际 ${a.second}")
+        val elemTy = arr.second
+        val outTy = "memref<$elemTy>"
+        val out = fresh()
+        sb.appendLine("  $out = memref.alloca() : $outTy")
+        sb.appendLine("  memref.store ${constant(if (isFloat(elemTy)) "0.0" else "0", elemTy)}, $out[] : $outTy")
+        sb.appendLine(
+            "  linalg.generic {indexing_maps = [#map1d, #map0d], " +
+                "iterator_types = [\"reduction\"]} " +
+                "ins(${a.first} : ${a.second}) outs($out : $outTy) {"
+        )
+        sb.appendLine("  ^bb0(%in: $elemTy, %.out: $elemTy):")
+        val sum = fresh()
+        val op = if (isFloat(elemTy)) "addf" else "addi"
+        sb.appendLine("    $sum = arith.$op %in, %.out : $elemTy")
+        sb.appendLine("    linalg.yield $sum : $elemTy")
+        sb.appendLine("  }")
+        val total = fresh()
+        sb.appendLine("  $total = memref.load $out[] : $outTy")
+        if (name == "array.sum") return total to elemTy
+
+        val asF64 = when (elemTy) {
+            "f64" -> total
+            "f32" -> fresh().also { sb.appendLine("  $it = arith.extf $total : f32 to f64") }
+            else -> fresh().also { sb.appendLine("  $it = arith.sitofp $total : $elemTy to f64") }
+        }
+        val divisor = constant("${arr.first.toDouble()}", "f64")
+        val mean = fresh()
+        sb.appendLine("  $mean = arith.divf $asF64, $divisor : f64")
+        return mean to "f64"
     }
 
     /** 从 MLIR struct 类型反查 struct 名，用于字段索引。 */
@@ -972,11 +1076,22 @@ class MlirEmitter {
         is BoolLit -> "i1"
         is StrLit -> "!llvm.ptr"
         is ArrayLit -> e.elements.firstOrNull()?.let { typeOf(it) }?.let { arrayType(e.elements.size, it) }
+        is Slice -> typeOf(e.target)
         is Ident -> varTypes[e.name] ?: constTypes[e.name]
         is BinaryOp -> if (e.op in setOf("==", "!=", "<", "<=", ">", ">=", "&&", "||")) "i1" else typeOf(e.lhs)
         is UnaryOp -> if (e.op == "!") "i1" else typeOf(e.operand)
-        is Call -> StrBuiltins.of(e)?.let { mlirType(TypeRef(it.result)) }
-            ?: (e.callee as? Ident)?.name?.let { info.functionReturns[it] }?.let { mlirType(it) }?.takeIf { it.isNotEmpty() }
+        is Call -> {
+            val cname = (e.callee as? Ident)?.name
+            val reduce = ArrayBuiltins.of(e)
+            val vectorOp = ArrayBuiltins.vectorOp(e)
+            when {
+                reduce == "mean" -> "f64"
+                reduce == "sum" -> typeOf(e.args.firstOrNull() ?: NilLit)?.let { parseArrayType(it)?.second }
+                vectorOp != null -> typeOf(e.args.firstOrNull() ?: NilLit)
+                else -> StrBuiltins.of(e)?.let { mlirType(TypeRef(it.result)) }
+                    ?: cname?.let { info.functionReturns[it] }?.let { mlirType(it) }?.takeIf { it.isNotEmpty() }
+            }
+        }
         is IfExpr -> typeOf(e.then.tail ?: e.elseBranch ?: NilLit)
         is BlockExpr -> typeOf(e.block.tail ?: NilLit)
         is ForExpr -> "i64"

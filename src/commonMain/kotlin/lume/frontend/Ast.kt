@@ -26,6 +26,8 @@ data class Call(val callee: Expr, val args: List<Expr>) : Expr
 /** 统一 GPU 运算语法：gpu kernel(args)。后端由运行时按 CUDA→oneAPI→Vulkan 选择，源码不变。 */
 data class GpuCall(val callee: Expr, val args: List<Expr>, val grid: Long = 1) : Expr
 data class Index(val target: Expr, val index: Expr) : Expr
+/** 数组切片 a[l:r]（左闭右开），阶段二用 memref.subview 零拷贝实现。 */
+data class Slice(val target: Expr, val from: Expr, val to: Expr) : Expr
 data class Field(val target: Expr, val name: String) : Expr
 data class StructInit(val name: String, val fields: List<Pair<String, Expr>>) : Expr
 data class IfExpr(val cond: Expr, val then: Block, val elseBranch: Expr?) : Expr

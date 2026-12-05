@@ -232,4 +232,45 @@ if [ -f "$ARR_SRC" ] && [ -f "$ARROPS_SRC" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- 类 NumPy 阶段二：归约与零拷贝切片
+echo "=> 12. 类 NumPy 阶段二：数组归约与零拷贝切片"
+REDUCE_SRC="$ROOT/examples/array_reduce_showcase.lux"
+SLICE_SRC="$ROOT/examples/array_slice_showcase.lux"
+if [ -f "$REDUCE_SRC" ] && [ -f "$SLICE_SRC" ]; then
+    REDUCE_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$REDUCE_SRC" --main answer --emit-only 2>/dev/null)
+    REDUCE_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$REDUCE_SRC" --main answer --out "$OUT/array_reduce" 2>/dev/null | tail -1)
+    SLICE_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$SLICE_SRC" --main answer --emit-only 2>/dev/null)
+    SLICE_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$SLICE_SRC" --main answer --out "$OUT/array_slice" 2>/dev/null | tail -1)
+    if [ "$REDUCE_VAL" = "15" ] && [ "$SLICE_VAL" = "150" ] &&
+       [[ "$REDUCE_EMIT" == *'iterator_types = ["reduction"]'* ]] &&
+       [[ "$SLICE_EMIT" == *'memref.subview'* ]]; then
+        echo "   [PASS] 数组归约(sum+mean=15, reduction linalg) + 零拷贝切片(150, memref.subview)"
+    else
+        echo "   [FAIL] 数组归约/切片异常: reduce='$REDUCE_VAL' slice='$SLICE_VAL'" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- 类 NumPy 阶段三：向量化逐元素运算
+echo "=> 13. 类 NumPy 阶段三：vector.transfer_read/write 向量化"
+VEC_SRC="$ROOT/examples/array_vector_showcase.lux"
+if [ -f "$VEC_SRC" ]; then
+    VEC_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$VEC_SRC" --main answer --emit-only 2>/dev/null)
+    VEC_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$VEC_SRC" --main answer --out "$OUT/array_vector" 2>/dev/null | tail -1)
+    VEC_LL="$OUT/array_vector/verify.ll"
+    if [ "$VEC_VAL" = "100" ] && [[ "$VEC_EMIT" == *'vector.transfer_read'* ]] &&
+       [ -f "$VEC_LL" ] && grep -q '<4 x i64>' "$VEC_LL"; then
+        echo "   [PASS] 向量化逐元素运算 (vadd+vmul+sum=100, LLVM IR 含 <4 x i64> 向量指令)"
+    else
+        echo "   [FAIL] 向量化异常: value='$VEC_VAL' ll='$VEC_LL'" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

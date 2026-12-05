@@ -219,7 +219,7 @@ obj.method(x)
 0..=10       # 左闭右闭
 ```
 
-### 4.7 数组与逐元素运算 ✅（阶段一）
+### 4.7 数组、归约与切片 ✅（阶段一 + 阶段二）
 
 ```lume
 a = Array[1.0, 2.0, 3.0]     # 数组字面量，元素类型必须一致
@@ -227,6 +227,11 @@ b = a + 1.0                  # 标量广播，逐元素 -> [2.0, 3.0, 4.0]
 c = a + Array[10.0, 20.0, 30.0]  # 等长数组逐元素相加
 x = c[1]                     # 索引读取（memref.load）
 d = a * 2.0 - 1.0            # 可链式，+ - * / 均已发射 linalg.generic
+
+s = array.sum(a)             # 全数组归约 -> f64，发射 reduction linalg.generic
+m = array.mean(a)            # 全数组均值 -> f64（整数数组也转 f64）
+v = a[1:3]                   # 左闭右开切片，memref.subview 零拷贝（不复制元素）
+y = v[0] + array.sum(v)      # 切片结果可继续参与索引、逐元素运算与归约
 ```
 
 规则：
@@ -235,8 +240,18 @@ d = a * 2.0 - 1.0            # 可链式，+ - * / 均已发射 linalg.generic
 - 编译期拒绝元素类型不一致、长度不一致（emitter 侧）、非数值标量广播
 - 发射为一维 `memref<NxT>` + `linalg.generic`（`#map1d`/`#map0d`），降级管线用
   `convert-linalg-to-loops` 转 `scf.for` 后并入 LLVM IR
-- 阶段二（归约 `sum/mean`、零拷贝切片）与阶段三（linalg 融合/vectorization）仍是规划中；
-  **暴力枚举优化随阶段三自动搭车生效**
+- `array.sum/mean` 只接受数组，返回标量（`sum` 保留元素类型，`mean` 统一 `f64`）；
+  发射 `iterator_types = ["reduction"]` 的 `linalg.generic`，零值写入 0D memref 后读回
+- `a[l:r]` 左闭右开，**阶段二要求边界为整数字面量**，越界或空区间编译期报错；
+  发射 `memref.subview`，只改 offset/size/stride，不拷贝数据
+- `array.vadd(a, b)` / `array.vmul(a, b)`（阶段三）：等长数组向量化逐元素加/乘，发射
+  `vector.transfer_read` + `arith.*` on `vector<NxT>` + `vector.transfer_write`，由 pipeline 的
+  `convert-vector-to-llvm` 生成 LLVM 向量 `load/add/mul`（实测 `<4 x i64>`）；**暴力枚举式的
+  逐元素组合直接搭车受益**
+- 阶段三未采用 MLIR 23 的 `linalg-vectorization` pass：CAPI 未注册该 pass，且
+  `transform-interpreter` 的 sequence 残留无法翻译到 LLVM IR；改为 emitter 直发 vector op，
+  更可控且不影响阶段一/二的 linalg.generic 路径
+- 阶段四（GPU 数组参数 / StringZilla `Strs`）仍是规划中
 
 ---
 

@@ -273,9 +273,16 @@ class Parser(private val tokens: List<Token>) {
                 }
                 match(TokenType.DOT) -> expr = Field(expr, expect(TokenType.IDENT).lexeme)
                 match(TokenType.LBRACKET) -> {
-                    val idx = parseExpr()
-                    expect(TokenType.RBRACKET)
-                    expr = Index(expr, idx)
+                    val first = parseExpr()
+                    if (match(TokenType.COLON)) {
+                        // a[l:r]：左闭右开切片；阶段二要求边界为整数字面量（静态可知 offset/size）。
+                        val last = parseExpr()
+                        expect(TokenType.RBRACKET)
+                        expr = Slice(expr, first, last)
+                    } else {
+                        expect(TokenType.RBRACKET)
+                        expr = Index(expr, first)
+                    }
                 }
                 match(TokenType.LBRACE) -> {
                     val fields = mutableListOf<Pair<String, Expr>>()

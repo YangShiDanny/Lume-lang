@@ -48,6 +48,23 @@ object StrBuiltins {
                     else -> "!llvm.ptr, i64, !llvm.ptr, i64"
                 }
                 add("func.func private @${spec.symbol}($args) -> ${spec.mlirResult}")
-            }
         }
+    }
+}
+
+/** 数组内建：`array.sum(arr)` / `array.mean(arr)` 全数组归约，编译期发射 linalg reduction。 */
+object ArrayBuiltins {
+    /** 识别 `array.<name>(...)`；其他调用返回 null。 */
+    fun of(call: Call): String? {
+        val field = call.callee as? Field ?: return null
+        if ((field.target as? Ident)?.name != "array") return null
+        return field.name.takeIf { it == "sum" || it == "mean" }
+    }
+
+    /** 识别向量化逐元素运算 `array.vadd/vmul(a, b)`。 */
+    fun vectorOp(call: Call): String? {
+        val field = call.callee as? Field ?: return null
+        if ((field.target as? Ident)?.name != "array") return null
+        return field.name.takeIf { it == "vadd" || it == "vmul" }
+    }
 }

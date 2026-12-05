@@ -1,6 +1,6 @@
 # Lume 项目 TODO
 
-> 更新：2026-12-04 · 状态以 `tools/verify.sh` 端到端验证和 `examples/str_showcase.lux` 为准。
+> 更新：2026-12-05 · 状态以 `tools/verify.sh` 端到端验证和 `examples/str_showcase.lux` 为准。
 > 图例：✅ 已完成 · 🚧 WIP（已开工，未收尾）· ⬜ 未完成（规划中）
 
 ---
@@ -48,6 +48,8 @@
 - [x] **@repr(C) C ABI 字段宽度**：`SemanticInfo` 保存 `structReprC` 集合；`mlirStructType` 对 repr(C) 的 `u32` 发 `i32`、`u64/usize` 发 `i64`，并在 insert/extract 两侧做 trunci/extsi 宽度适配。`examples/reprc_showcase.lux` 返回 2，固化进 `verify.sh` 第 7 组断言
 - [x] **性能基准** `tools/bench-stringzilla.sh` + `docs/benchmarks.md`：实测当前 serial/SWAR shim 的 `find` 5.04 GB/s vs glibc memmem 10.15 GB/s（0.50x，因 AVX2 未启用）、utf8 计数 1.10x；如实记录差距，对应 SIMD dispatch WIP
 - [x] **struct 具名返回槽落地**：`mlirType` 把具名 struct 映射为 `!llvm.struct<...>`（原先错误回退成 `i64`）；struct/`!llvm.ptr` 返回槽改走 SSA，不再用非法 `memref<1x!llvm.struct<...>>`/`memref<1x!llvm.ptr>`；`zero()` 对 struct 发 `llvm.mlir.undef`。`examples/struct_return_showcase.lux` 跨函数返回 Vec3 并取字段求和得 6，固化进 `verify.sh` 第 8 组断言
+- [x] **类 NumPy 阶段三：向量化逐元素运算**：`array.vadd/vmul` 由 emitter 直发 `vector.transfer_read` + `arith.addi/muli` on `vector<NxT>` + `vector.transfer_write`，pipeline 加 `convert-vector-to-llvm`（JVM/native 同步），LLVM IR 实测 `<4 x i64>` 向量 load/add/mul；pipeline 另加 `linalg-fuse-elementwise-ops` 融合相邻 linalg。`examples/array_vector_showcase.lux`（vadd+vmul+sum=100）固化进 `verify.sh` 第 13 组断言。**未走 MLIR pass 自动向量化**：MLIR 23 CAPI 未注册 linalg vectorize pass，`transform-interpreter` 的 sequence 残留无法翻译到 LLVM IR，故改为 emitter 直发（更可控，不影响阶段一/二路径）
+- [x] **类 NumPy 阶段二：归约与零拷贝切片**：`array.sum/array.mean` 全数组归约（`linalg.generic` reduction iterator，0D memref 读回；mean 统一 f64）、`a[l:r]` 左闭右开切片（`memref.subview` 静态 offset/size/stride，零拷贝；边界限整数字面量并编译期越界检查）。`examples/array_reduce_showcase.lux`（sum+mean=15）、`array_slice_showcase.lux`（切片索引+归约=150）固化进 `verify.sh` 第 12 组断言
 - [x] **类 NumPy 阶段一：数组字面量 + 逐元素运算**：`Array[e1,...]` 解析/AST/类型推断（`Array<T>`）、编译期广播与元素类型检查（`SemanticAnalyzer.inferBinary`）、emitter 用 `memref<NxT>` + `linalg.generic`（`#map1d`/`#map0d`）发射 `+ - * /`，索引走 `memref.load`；降级管线新增 `convert-linalg-to-loops`（JVM/native 两侧）。`examples/array_showcase.lux`（广播=12）、`array_ops_showcase.lux`（数组+数组/f64 乘法=34）固化进 `verify.sh` 第 11 组断言
 - [x] **struct/tuple 模式匹配真正解构**：重写 `MlirEmitter.bindPatternVars`，`StructPat`/`TuplePat` 分支用 `llvm.extractvalue` 从聚合体 subject 逐字段取值并绑定子变量（原先重复绑定整个 SSA 导致取不到字段）；`repr(C)` 字段复用 `emitField` 的宽度适配。`examples/pattern_match_showcase.lux` 解构 Vec3 求和得 6，固化进 `verify.sh` 第 10 组断言
 - [x] **ASCII 大小写内建** `str.to_lower/str.to_upper`：runtime 侧 `lume_str_to_lower/to_upper` 把只读字面量拷贝到 4 槽轮换静态 buffer 后原地 ASCII 转换（非线程安全、指针下次调用前有效）；`StrBuiltins` + `MlirEmitter.emitStrCall` 全链路接线。`examples/str_case_showcase.lux` 返回 1712，固化进 `verify.sh` 第 9 组断言；`docs/syntax.md` 与 `docs/runtime-abi.md` 同步
@@ -74,8 +76,6 @@
 - [ ] 集合与泛型迭代：`for x in <collection>`（当前仅 `Range`）
 - [ ] **类 NumPy 数组（分四阶段，收益最大的一块）**：核心是 `ptr + shape + strides` 视图语义 + 编译期广播检查 + `linalg.generic` 发射 + MLIR 现成 pass，**不自己写数组循环优化器**
   - [x] 阶段一 视图与逐元素：`Array<T>` 类型、`Array[...]` 字面量、`SemanticAnalyzer` 编译期广播拒绝、逐元素 `+ - * /` 发射 `linalg.generic`；验收 `Array[1,2,3] + 10` 广播=12、等长数组/f64 乘法=34（注：未做独立的 `lume_array_view` 运行时结构，阶段一直接用 `memref<NxT>`）
-  - [ ] 阶段二 归约与切片：`sum/mean` 全数组归约（先不做 `axis`，`linalg.generic` 的 `reduction` iterator）、切片 `a[l:r]` 只改 strides/offset 零拷贝
-  - [ ] 阶段三 接入 linalg 优化 pass：pipeline 加 `-linalg-fuse-elementwise-ops` / `-linalg-vectorization`，确认生成 `vector.transfer_read/write` 而非标量循环；**暴力枚举优化在此自动搭车生效**
   - [ ] 阶段四 GPU / StringZilla 预留：`@gpu.kernel` 数组参数映射 `gpu.launch` buffer；`Strs` 作为特殊 `Array<str>` 的接入评估（与 `docs/stringzilla-gpu.md` 对齐，不与通用 `Array` 混用）
 - [ ] 真正的方法与 trait / 接口系统（当前方法通过自由函数 + 第一参数实现）
 - [ ] 独立 LumeGC（当前内存由 Kotlin/MLIR JIT 与 Zig 运行时按 C ABI 管理）
@@ -101,6 +101,9 @@ EXPECTED=1712 bash tools/verify.sh examples/str_case_showcase.lux # ASCII 大小
 EXPECTED=6 bash tools/verify.sh examples/pattern_match_showcase.lux # struct 模式解构
 EXPECTED=12 bash tools/verify.sh examples/array_showcase.lux        # 数组广播 + linalg.generic
 EXPECTED=34 bash tools/verify.sh examples/array_ops_showcase.lux    # 数组+数组 / f64 乘法
+EXPECTED=15 bash tools/verify.sh examples/array_reduce_showcase.lux # 数组归约 sum/mean
+EXPECTED=150 bash tools/verify.sh examples/array_slice_showcase.lux # 零拷贝切片 subview
+EXPECTED=100 bash tools/verify.sh examples/array_vector_showcase.lux # 向量化 vadd/vmul
 bash tools/test-boundaries.sh                         # 四类边界，6/6
 bash tools/bench-stringzilla.sh                       # StringZilla 吞吐基准
 java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \
