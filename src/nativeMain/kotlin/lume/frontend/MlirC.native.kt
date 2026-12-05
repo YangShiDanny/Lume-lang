@@ -50,6 +50,8 @@ class MlirC(libraryPath: String) : AutoCloseable {
             // @unroll 生成的 affine.for 先全展开，再降级回 scf；无 affine.for 时这两个 pass 是 no-op。
             "func.func(affine-loop-unroll{unroll-factor=-1})," +
                 "lower-affine," +
+                // linalg.generic（数组逐元素运算）降级成 scf.for，必须在 convert-scf-to-cf 之前。
+                "convert-linalg-to-loops," +
                 "convert-scf-to-cf," +
                 "convert-arith-to-llvm," +
                 "convert-cf-to-llvm," +

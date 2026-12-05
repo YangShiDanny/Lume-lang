@@ -1,0 +1,19 @@
+# struct 模式匹配解构端到端验收
+# StructPat 分支用 llvm.extractvalue 从聚合体 subject 逐字段取值绑定变量。
+
+@repr(C)
+struct Vec3:
+    x: i64
+    y: i64
+    z: i64
+
+make_vec = () -> (v: Vec3):
+    v = Vec3 { x: 1, y: 2, z: 3 }
+    v
+
+answer = () -> (r: i64):
+    v = make_vec()
+    r = match v:
+        Vec3 { x: a, y: b, z: c } => a + b + c
+        _ => 0
+    r

@@ -303,7 +303,12 @@ class Parser(private val tokens: List<Token>) {
         TokenType.TRUE -> { advance(); BoolLit(true) }
         TokenType.FALSE -> { advance(); BoolLit(false) }
         TokenType.NIL -> { advance(); NilLit }
-        TokenType.IDENT -> Ident(advance().lexeme)
+        TokenType.IDENT -> {
+            val name = advance().lexeme
+            // Array[1, 2, 3]：数组字面量；与 Ptr<T> 的索引 expr[i] 区分在“Array”这个构造名。
+            if (name == "Array" && check(TokenType.LBRACKET)) parseArrayLit()
+            else Ident(name)
+        }
         TokenType.LPAREN -> {
             advance(); val e = parseExpr(); expect(TokenType.RPAREN); e
         }
@@ -320,6 +325,16 @@ class Parser(private val tokens: List<Token>) {
             parseFor(anns)
         }
         else -> error("期望表达式, 得到 ${peek().type}")
+    }
+
+    private fun parseArrayLit(): ArrayLit {
+        expect(TokenType.LBRACKET)
+        val elements = mutableListOf<Expr>()
+        if (!check(TokenType.RBRACKET)) {
+            do { elements.add(parseExpr()) } while (match(TokenType.COMMA))
+        }
+        expect(TokenType.RBRACKET)
+        return ArrayLit(elements)
     }
 
     private fun parseIf(): IfExpr {

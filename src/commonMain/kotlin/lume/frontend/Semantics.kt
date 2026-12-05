@@ -231,6 +231,21 @@ class SemanticAnalyzer {
         is IntLit -> I64
         is FloatLit -> TypeRef("f64")
         is StrLit -> TypeRef("str")
+        is ArrayLit -> {
+            if (e.elements.isEmpty()) {
+                diags.error("数组字面量至少需要一个元素")
+                TypeRef("Array", listOf(I64))
+            } else {
+                val elemTys = e.elements.map { infer(it, env) }
+                val first = elemTys.first() ?: I64
+                elemTys.drop(1).forEachIndexed { i, ty ->
+                    if (ty != null && !compatible(first, ty)) {
+                        diags.error("数组元素类型不一致：第 0 个 $first，第 ${i + 1} 个 $ty")
+                    }
+                }
+                TypeRef("Array", listOf(first))
+            }
+        }
         is BoolLit -> BOOL
         is NilLit -> UNIT
         is Ident -> env[e.name]?.ty
@@ -380,6 +395,28 @@ class SemanticAnalyzer {
     private fun inferBinary(e: BinaryOp, env: MutableMap<String, BindingInfo>): TypeRef? {
         val l = infer(e.lhs, env)
         val r = infer(e.rhs, env)
+        // 数组逐元素运算：Array<T> op Array<T> 要求元素类型一致；Array<T> op 标量广播。
+        // 阶段一只支持一维、标量元素，且不做长度检查（长度在 emitter 从字面量取）。
+        val lArr = l?.takeIf { it.name == "Array" }
+        val rArr = r?.takeIf { it.name == "Array" }
+        if (lArr != null || rArr != null) {
+            if (e.op !in setOf("+", "-", "*", "/")) {
+                diags.error("数组只支持 + - * / 逐元素运算，实际 ${e.op}")
+            }
+            val elem = lArr?.args?.firstOrNull() ?: rArr?.args?.firstOrNull()
+            if (lArr != null && rArr != null &&
+                lArr.args.firstOrNull() != rArr.args.firstOrNull()
+            ) {
+                diags.error("数组元素类型不一致：${lArr.args.firstOrNull()} / ${rArr.args.firstOrNull()}")
+            }
+            if (elem != null && (lArr == null || rArr == null)) {
+                val scalar = if (lArr != null) r else l
+                if (scalar != null && !compatible(elem, scalar)) {
+                    diags.error("数组广播类型不匹配：元素 $elem 与标量 $scalar")
+                }
+            }
+            return TypeRef("Array", listOfNotNull(elem))
+        }
         return when (e.op) {
             "==", "!=" -> { if (l != null && r != null && !compatible(l, r)) diags.error("比较两侧类型不一致: $l / $r"); BOOL }
             "<", "<=", ">", ">=" -> {
@@ -468,6 +505,7 @@ class SemanticAnalyzer {
             is Index -> { collectEffects(e.target, out); collectEffects(e.index, out) }
             is Field -> collectEffects(e.target, out)
             is StructInit -> e.fields.forEach { collectEffects(it.second, out) }
+            is ArrayLit -> e.elements.forEach { collectEffects(it, out) }
             is BlockExpr -> collectEffects(e.block, out)
             is IfExpr -> {
                 collectEffects(e.cond, out); collectEffects(e.then, out)

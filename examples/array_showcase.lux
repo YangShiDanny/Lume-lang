@@ -1,0 +1,8 @@
+# 类 NumPy 阶段一：Array 字面量 + 逐元素运算（linalg.generic）+ 索引读取
+# i64 数组：Array[1,2,3] + 10 -> [11,12,13]，取下标 1 得 12。
+
+answer = () -> (r: i64):
+    a = Array[1, 2, 3]
+    b = a + 10
+    r = b[1]
+    r

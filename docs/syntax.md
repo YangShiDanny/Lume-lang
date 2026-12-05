@@ -171,8 +171,11 @@ result = match op:
 
 规则：
 - 每个 arm：`pattern => expr`
-- pattern 目前支持：`Ident`（变量绑定）、`_`（通配）、整数字面量、字符串字面量
-- 穷尽性检查（规划中，当前 Parser 只解析不检查）
+- pattern 支持：`Ident`（变量绑定）、`_`（通配）、整数字面量、字符串字面量、
+  `(p1, p2, ...)` 元组模式、`Struct { field: p, ... }` struct 模式
+- struct/tuple 模式在 MLIR 侧用 `llvm.extractvalue` 逐字段解构并绑定变量，
+  `@repr(C)` 字段自动做宽度适配；arm 体引用解构出的变量即可
+- 穷尽性检查：字面量分支需以通配/绑定分支兜底；`bool` 的两个字面量齐全也算穷尽
 - arm 体是**单表达式**，不支持 arm 内多语句块（v0.1 约束）
 
 ### 4.3 `for` 表达式
@@ -216,6 +219,25 @@ obj.method(x)
 0..=10       # 左闭右闭
 ```
 
+### 4.7 数组与逐元素运算 ✅（阶段一）
+
+```lume
+a = Array[1.0, 2.0, 3.0]     # 数组字面量，元素类型必须一致
+b = a + 1.0                  # 标量广播，逐元素 -> [2.0, 3.0, 4.0]
+c = a + Array[10.0, 20.0, 30.0]  # 等长数组逐元素相加
+x = c[1]                     # 索引读取（memref.load）
+d = a * 2.0 - 1.0            # 可链式，+ - * / 均已发射 linalg.generic
+```
+
+规则：
+- 字面量写成 `Array[...]`；元素类型须一致，限标量 `i32/i64/f32/f64/bool`
+- `Array<T> op Array<T>` 要求等长且元素类型一致；`Array<T> op 标量` 广播
+- 编译期拒绝元素类型不一致、长度不一致（emitter 侧）、非数值标量广播
+- 发射为一维 `memref<NxT>` + `linalg.generic`（`#map1d`/`#map0d`），降级管线用
+  `convert-linalg-to-loops` 转 `scf.for` 后并入 LLVM IR
+- 阶段二（归约 `sum/mean`、零拷贝切片）与阶段三（linalg 融合/vectorization）仍是规划中；
+  **暴力枚举优化随阶段三自动搭车生效**
+
 ---
 
 ## 5. 类型
@@ -230,13 +252,13 @@ obj.method(x)
 | `str` | 字符串 |
 | `()` | 无值 / 无返回 |
 | `Ptr<T>` | 指针 |
-| `Array<T>` | 数组（规划） |
+| `Array<T>` | 一维数组（阶段一：标量元素，逐元素运算 ✅） |
 
 ### 5.2 类型构造
 
 ```lume
 Ptr<f32>
-Array<f32>
+Array<f32>              # 一维数组（字面量 Array[...] + 逐元素运算已实现）
 Vec3                    # 用户 struct
 Tensor<f32>             # 泛型（语法已定，语义待实现）
 ```
@@ -350,19 +372,20 @@ struct Vec3:
 | 单表达式函数 | `f = (a: i64) -> a + 1` | ✅ |
 | 多语句函数 + 返回槽 | `f = (a: i64) -> (b: i64):` | ✅ |
 | `if` 表达式 | `if c:` / `else if` / `else:` | ✅ |
-| `match` 表达式 | `match x:` / `p => e` | ✅（无穷尽检查） |
+| `match` 表达式 | `match x:` / `p => e` | ✅（穷尽性检查） |
 | `for` 表达式 | `for x in 0..10:` | ✅（仅 Range） |
-| 调用 / 字段 / 索引 | `f(a).b[c]` | ✅ |
+| 调用 / 字段 / 索引 | `f(a).b[c]` | ✅（含数组 `memref.load`） |
 | `struct` | `struct T:` | ✅ |
-| 泛型类型语法 | `Array<f32>` | ✅（仅语法） |
+| 泛型类型语法 | `Array<f32>` | ✅（Array 已实现逐元素） |
+| 数组字面量 / 逐元素运算 | `Array[1,2,3] + 1` | ✅（阶段一，`linalg.generic`） |
 | 效果标注 | `!io` / `!gpu` | ✅（含传播检查） |
 | `@repr(C)` | struct 前 | ✅（语法/位置校验，布局待落地） |
 | `@c_abi` | 函数前 | ✅（可无函数体） |
 | `@gpu.kernel` | 函数前 | ✅（强制 `!gpu`） |
 | 块表达式 `: ...` | `v = :` | ✅ |
-| struct 构造 | `T { x: 1 }` | ✅（字段校验；MLIR 暂发射 undef） |
+| struct 构造 | `T { x: 1 }` | ✅（`llvm.insertvalue`） |
 | `match` 穷尽性 | — | ✅ |
-| 模式匹配扩展（tuple/struct） | — | ✅（语法与变量绑定） |
+| 模式匹配扩展（tuple/struct） | `Vec3 { x: a, ... }` | ✅（`llvm.extractvalue` 解构） |
 | 闭区间 Range | `0..=n` | ✅ |
 | 早期 return | `return expr` | ✅（发射 `cf.br` 到统一出口块） |
 

@@ -14,6 +14,8 @@ sealed interface Expr : Node
 data class IntLit(val value: Long) : Expr
 data class FloatLit(val value: Double) : Expr
 data class StrLit(val value: String) : Expr
+/** 数组字面量 Array[1, 2, 3]，元素类型必须一致（阶段一只支持标量元素）。 */
+data class ArrayLit(val elements: List<Expr>) : Expr
 data class BoolLit(val value: Boolean) : Expr
 object NilLit : Expr
 data class Ident(val name: String) : Expr

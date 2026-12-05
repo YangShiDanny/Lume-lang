@@ -195,4 +195,41 @@ if [ -f "$CASE_SRC" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- struct/tuple 模式匹配解构断言
+echo "=> 10. struct 模式匹配 llvm.extractvalue 解构"
+PAT_SRC="$ROOT/examples/pattern_match_showcase.lux"
+if [ -f "$PAT_SRC" ]; then
+    PAT_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$PAT_SRC" --main answer --emit-only 2>/dev/null)
+    PAT_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$PAT_SRC" --main answer --out "$OUT/pattern" 2>/dev/null | tail -1)
+    PAT_EXTRACT=$(echo "$PAT_EMIT" | grep -c 'llvm.extractvalue' || true)
+    if [ "$PAT_VAL" = "6" ] && [ "$PAT_EXTRACT" -ge 3 ]; then
+        echo "   [PASS] struct 模式解构 (结果=6, $PAT_EXTRACT 条 llvm.extractvalue)"
+    else
+        echo "   [FAIL] struct 模式解构异常: value='$PAT_VAL' extract=$PAT_EXTRACT" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------- 类 NumPy 阶段一断言
+echo "=> 11. 类 NumPy 阶段一：Array 字面量 + linalg.generic 逐元素运算"
+ARR_SRC="$ROOT/examples/array_showcase.lux"
+ARROPS_SRC="$ROOT/examples/array_ops_showcase.lux"
+if [ -f "$ARR_SRC" ] && [ -f "$ARROPS_SRC" ]; then
+    ARR_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$ARR_SRC" --main answer --emit-only 2>/dev/null)
+    ARR_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$ARR_SRC" --main answer --out "$OUT/array" 2>/dev/null | tail -1)
+    ARROPS_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$ARROPS_SRC" --main answer --out "$OUT/array_ops" 2>/dev/null | tail -1)
+    ARR_LINALG=$(echo "$ARR_EMIT" | grep -c 'linalg.generic' || true)
+    if [ "$ARR_VAL" = "12" ] && [ "$ARROPS_VAL" = "34" ] && [ "$ARR_LINALG" -ge 1 ]; then
+        echo "   [PASS] Array 逐元素运算 (广播=12, 数组+数组/f64=34, $ARR_LINALG 条 linalg.generic)"
+    else
+        echo "   [FAIL] Array 逐元素运算异常: broadcast='$ARR_VAL' ops='$ARROPS_VAL' linalg=$ARR_LINALG" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

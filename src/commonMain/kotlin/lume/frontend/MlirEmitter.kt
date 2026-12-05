@@ -40,7 +40,9 @@ class MlirEmitter {
         varTypes = LinkedHashMap()
         storage = LinkedHashMap()
 
-        sb.appendLine("// LumeC generated MLIR | dialects: func, arith, cf, scf, affine, memref, llvm")
+        sb.appendLine("// LumeC generated MLIR | dialects: func, arith, cf, scf, affine, memref, linalg, llvm")
+        sb.appendLine("#map1d = affine_map<(d0) -> (d0)>")
+        sb.appendLine("#map0d = affine_map<(d0) -> ()>")
         sb.appendLine("module {")
         // 统一 GPU 运算入口：后端差异全部封装在 Zig 运行时内部
         sb.appendLine("  func.func private @lume_gpu_launch_i64(!llvm.ptr, i64, i64, i64, i64, i64) -> i64")
@@ -85,6 +87,15 @@ class MlirEmitter {
      */
     private fun needsSsaSlot(ty: String): Boolean =
         ty.startsWith("!llvm.struct") || ty == "!llvm.ptr"
+
+    /** 一维数组类型 memref<NxT>，N 来自字面量；标量元素用默认 mlirType 映射。 */
+    private fun arrayType(len: Int, elemTy: String): String = "memref<${len}x$elemTy>"
+
+    /** 从 memref<NxT> 解析 (N, T)；非数组返回 null。 */
+    private fun parseArrayType(ty: String): Pair<Int, String>? {
+        val m = Regex("memref<(\\d+)x([^>]+)>").matchEntire(ty) ?: return null
+        return m.groupValues[1].toInt() to m.groupValues[2]
+    }
 
     /** C ABI 字段宽度：u32 -> i32、usize/u64 -> i64；其余沿用 Lume 默认映射。 */
     private fun mlirFieldType(t: TypeRef, cAbi: Boolean): String = when {
@@ -306,6 +317,7 @@ class MlirEmitter {
         is FloatLit -> constant("${e.value}", "f64") to "f64"
         is BoolLit -> constant(if (e.value) "true" else "false", "i1") to "i1"
         is StrLit -> stringLiteral(e.value) to "!llvm.ptr"
+        is ArrayLit -> emitArrayLit(e)
         is NilLit -> null
         is Ident -> emitIdent(e.name)
         is BinaryOp -> emitBinary(e)
@@ -321,6 +333,29 @@ class MlirEmitter {
         is ForExpr -> emitFor(e)
         is RangeExpr -> throw MlirEmitException("Range 只能出现在 for 的迭代位置")
         is FnExpr -> throw MlirEmitException("函数字面量暂未接入 MLIR 发射")
+    }
+
+    /**
+     * Array[e1, e2, ...] -> memref.alloca + 逐元素 store。
+     * 数组是可变内存（不是 SSA 聚合体），后续逐元素运算通过 linalg.generic 读写。
+     */
+    private fun emitArrayLit(e: ArrayLit): Pair<String, String> {
+        if (e.elements.isEmpty()) throw MlirEmitException("数组字面量至少需要一个元素")
+        val vals = e.elements.map { emitExpr(it) ?: throw MlirEmitException("数组元素没有值") }
+        val elemTy = vals.first().second
+        vals.drop(1).forEach {
+            if (it.second != elemTy) {
+                throw MlirEmitException("数组元素类型不一致：$elemTy / ${it.second}")
+            }
+        }
+        val ty = arrayType(vals.size, elemTy)
+        val ptr = fresh()
+        sb.appendLine("  $ptr = memref.alloca() : $ty")
+        vals.forEachIndexed { i, v ->
+            val idx = constant("$i", "index")
+            sb.appendLine("  memref.store ${v.first}, $ptr[$idx] : $ty")
+        }
+        return ptr to ty
     }
 
     private fun emitIdent(name: String): Pair<String, String> {
@@ -371,6 +406,10 @@ class MlirEmitter {
     private fun emitBinary(e: BinaryOp): Pair<String, String> {
         val l = emitExpr(e.lhs) ?: throw MlirEmitException("二元运算左值无效")
         val r = emitExpr(e.rhs) ?: throw MlirEmitException("二元运算右值无效")
+        // 数组逐元素运算：linalg.generic + 1D affine map。数组+数组或数组+标量广播。
+        if (parseArrayType(l.second) != null || parseArrayType(r.second) != null) {
+            return emitArrayBinary(e.op, l, r)
+        }
         var ty = l.second
         if (ty != r.second && isFloat(r.second)) ty = r.second
         val cmpInt = mapOf(
@@ -416,6 +455,52 @@ class MlirEmitter {
                 return v to ty
             }
         }
+    }
+
+    /**
+     * 一维数组逐元素二则运算：发射 linalg.generic。
+     * 数组+数组 -> ins 两个 memref + 1D map；数组+标量 -> 标量用 0D map 广播。
+     * 结果写入新分配的 outs memref，返回该 memref SSA（类型 memref<NxT>）。
+     */
+    private fun emitArrayBinary(op: String, l: Pair<String, String>, r: Pair<String, String>): Pair<String, String> {
+        val lArr = parseArrayType(l.second)
+        val rArr = parseArrayType(r.second)
+        if (lArr == null && rArr == null) throw MlirEmitException("数组运算至少一侧是数组")
+        val (len, elemTy) = lArr ?: rArr!!
+        if (rArr != null && rArr.first != len) {
+            throw MlirEmitException("数组长度不一致：${lArr?.first} / ${rArr.first}（阶段一只支持等长）")
+        }
+        val name = when (op) {
+            "+" -> if (isFloat(elemTy)) "addf" else "addi"
+            "-" -> if (isFloat(elemTy)) "subf" else "subi"
+            "*" -> if (isFloat(elemTy)) "mulf" else "muli"
+            "/" -> if (isFloat(elemTy)) "divf" else "divsi"
+            else -> throw MlirEmitException("数组只支持 + - * /，实际 $op")
+        }
+        val outTy = arrayType(len, elemTy)
+        val out = fresh()
+        sb.appendLine("  $out = memref.alloca() : $outTy")
+
+        val insValues = mutableListOf<String>()
+        val insTypes = mutableListOf<String>()
+        val maps = mutableListOf<String>()
+        // linalg.generic 的每个 ins operand（含 0D 标量）都作为 bb 参数传入，顺序与 ins 一致。
+        insValues += l.first; insTypes += l.second; maps += if (lArr != null) "#map1d" else "#map0d"
+        insValues += r.first; insTypes += r.second; maps += if (rArr != null) "#map1d" else "#map0d"
+        maps += "#map1d"
+
+        sb.appendLine(
+            "  linalg.generic {indexing_maps = [${maps.joinToString(", ")}], " +
+                "iterator_types = [\"parallel\"]} " +
+                "ins(${insValues.joinToString(", ")} : ${insTypes.joinToString(", ")}) " +
+                "outs($out : $outTy) {"
+        )
+        sb.appendLine("  ^bb0(%lhs: $elemTy, %rhs: $elemTy, %.out: $elemTy):")
+        val result = fresh()
+        sb.appendLine("    $result = arith.$name %lhs, %rhs : $elemTy")
+        sb.appendLine("    linalg.yield $result : $elemTy")
+        sb.appendLine("  }")
+        return out to outTy
     }
 
     private fun emitCall(e: Call): Pair<String, String>? {
@@ -568,6 +653,18 @@ class MlirEmitter {
     private fun emitIndex(e: Index): Pair<String, String> {
         val target = emitExpr(e.target) ?: throw MlirEmitException("索引目标没有值")
         val index = emitExpr(e.index) ?: throw MlirEmitException("索引下标没有值")
+        val arr = parseArrayType(target.second)
+        if (arr != null) {
+            // 数组索引：memref.load，下标必须是 index 类型。
+            val idx = if (index.second == "index") index.first else {
+                val cast = fresh()
+                sb.appendLine("  $cast = arith.index_cast ${index.first} : ${index.second} to index")
+                cast
+            }
+            val v = fresh()
+            sb.appendLine("  $v = memref.load ${target.first}[$idx] : ${target.second}")
+            return v to arr.second
+        }
         val elemTy = target.second.removePrefix("!llvm.ptr<").removeSuffix(">").ifEmpty { "i64" }
         val v = fresh()
         sb.appendLine("  $v = llvm.load ${target.first} : !llvm.ptr -> $elemTy")
@@ -810,23 +907,63 @@ class MlirEmitter {
         return result to resultTy
     }
 
+    /**
+     * 把 subject 聚合体按 pattern 解构并绑定变量。
+     * subject 是 llvm.struct 时用 llvm.extractvalue 逐字段取值；repr(C) 字段
+     * 与 emitField 一样做宽度适配（i32 -> i64 / f64），保证 arm 体里类型一致。
+     */
     private fun bindPatternVars(p: Pattern, value: String, ty: String) {
         when (p) {
             is VarPat -> { env[p.name] = value; varTypes[p.name] = ty }
-            is TuplePat -> p.items.forEachIndexed { i, sub ->
-                bindPatternVars(sub, value, info.globals[sub.renderName()]?.let { mlirType(it) } ?: "i64")
+            is WildcardPat, is LitPat -> Unit
+            is StructPat -> {
+                if (!ty.startsWith("!llvm.struct")) {
+                    throw MlirEmitException("struct 模式 $p.name 需要聚合体 subject，实际 $ty")
+                }
+                val fields = info.structFields[p.name]
+                    ?: throw MlirEmitException("未知的 struct 模式类型 ${p.name}")
+                val cAbi = p.name in info.structReprC
+                for ((fname, sub) in p.fields) {
+                    val idx = fields.indexOfFirst { it.name == fname }
+                    if (idx < 0) throw MlirEmitException("struct ${p.name} 没有字段 $fname")
+                    val extracted = fresh()
+                    sb.appendLine("  $extracted = llvm.extractvalue $value[$idx] : $ty")
+                    val fieldTy = mlirFieldType(fields[idx].ty, cAbi)
+                    val want = mlirType(fields[idx].ty)
+                    bindPatternVars(sub, adaptField(extracted, fieldTy, want), want)
+                }
             }
-            is StructPat -> p.fields.forEach { (name, sub) ->
-                bindPatternVars(sub, value, info.structFields[p.name]
-                    ?.firstOrNull { it.name == name }?.let { mlirType(it.ty) } ?: "i64")
+            is TuplePat -> {
+                if (!ty.startsWith("!llvm.struct")) {
+                    throw MlirEmitException("tuple 模式需要聚合体 subject，实际 $ty")
+                }
+                val elemTypes = structElementTypes(ty)
+                p.items.forEachIndexed { i, sub ->
+                    val extracted = fresh()
+                    sb.appendLine("  $extracted = llvm.extractvalue $value[$i] : $ty")
+                    val elemTy = elemTypes.getOrNull(i) ?: "i64"
+                    bindPatternVars(sub, extracted, elemTy)
+                }
             }
-            else -> Unit
         }
     }
 
-    private fun Pattern.renderName(): String = when (this) {
-        is VarPat -> name
-        else -> ""
+    /** 从 `!llvm.struct<(i64, i32)>` 提取元素类型列表，供 TuplePat 绑定。 */
+    private fun structElementTypes(ty: String): List<String> {
+        val inner = ty.removePrefix("!llvm.struct<(").removeSuffix(")>")
+        return if (inner == ty) emptyList() else inner.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    /** 把 struct 字段从 C ABI 宽度适配回 Lume 标量宽度（与 emitField 一致）。 */
+    private fun adaptField(value: String, from: String, to: String): String {
+        if (from == to) return value
+        val out = fresh()
+        if (isFloat(to)) {
+            sb.appendLine("  $out = arith.sitofp $value : $from to $to")
+        } else {
+            sb.appendLine("  $out = arith.extsi $value : $from to $to")
+        }
+        return out
     }
 
     private fun typeOf(e: Expr): String? = when (e) {
@@ -834,6 +971,7 @@ class MlirEmitter {
         is FloatLit -> "f64"
         is BoolLit -> "i1"
         is StrLit -> "!llvm.ptr"
+        is ArrayLit -> e.elements.firstOrNull()?.let { typeOf(it) }?.let { arrayType(e.elements.size, it) }
         is Ident -> varTypes[e.name] ?: constTypes[e.name]
         is BinaryOp -> if (e.op in setOf("==", "!=", "<", "<=", ">", ">=", "&&", "||")) "i1" else typeOf(e.lhs)
         is UnaryOp -> if (e.op == "!") "i1" else typeOf(e.operand)
