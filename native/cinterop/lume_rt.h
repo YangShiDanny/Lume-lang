@@ -91,6 +91,8 @@ int32_t lume_str_compare(const char *a, size_t a_len, const char *b, size_t b_le
 uint64_t lume_str_hash(const char *text, size_t length, uint64_t seed);
 uint64_t lume_str_bytesum(const char *text, size_t length);
 int64_t lume_str_utf8_count(const char *text, size_t length);
+int64_t lume_str_grapheme_count(const char *text, size_t length);
+int64_t lume_str_word_count(const char *text, size_t length);
 void lume_str_lower_ascii(char *buf, size_t length);
 void lume_str_upper_ascii(char *buf, size_t length);
 size_t lume_str_len(const char *text);

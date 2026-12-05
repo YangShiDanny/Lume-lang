@@ -1,0 +1,13 @@
+# UAX #29 分段计数端到端验收（StringZilla graphemes / wordbreaks serial 内核）。
+# grapheme_count 计"可见字符"：ZWJ 家庭 emoji 是 7 个码点但只算 1 个 grapheme；
+# utf8_count 计码点数（7），两者语义不同。word_count 计词边界段，空白也算一段。
+# 5 + 1 + 7 + 1 + 3 = 17。
+
+answer = () -> (r: i64):
+    g1 = str.grapheme_count("hello")
+    g2 = str.grapheme_count("👨‍👩‍👧‍👦")
+    u2 = str.utf8_count("👨‍👩‍👧‍👦")
+    w1 = str.word_count("hello")
+    w2 = str.word_count("hello world")
+    r = g1 + g2 + u2 + w1 + w2
+    r

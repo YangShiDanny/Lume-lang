@@ -31,13 +31,20 @@ if [ -n "${LUME_ZIG:-}" ] && [ -x "$LUME_ZIG" ]; then
 else
   ZIG="$BASE/zig-root/usr/bin/zig"
   if [ ! -x "$ZIG" ]; then
-    echo "==> 下载 Zig 0.17.1"
+    # Zig 0.17.1 已从 GitHub 迁到 Codeberg，release 页无预编译二进制；
+    # 预编译包只在 ziglang.org/download。先试 gh-proxy（镜像若有则命中），404 降级官方直链。
+    ZIG_VER="0.17.1"
+    echo "==> 下载 Zig $ZIG_VER"
     case "$PLATFORM" in
-      linux) ZIG_PKG=zig-x86_64-linux-0.17.1.tar.xz ;;
-      macos) ZIG_PKG=zig-aarch64-macos-0.17.1.tar.xz ;;
+      linux) ZIG_PKG=zig-x86_64-linux-$ZIG_VER.tar.xz ;;
+      macos) ZIG_PKG=zig-aarch64-macos-$ZIG_VER.tar.xz ;;
     esac
-    curl -fL --retry 3 -o "$BASE/$ZIG_PKG" \
-      "https://gh-proxy.com/https://github.com/ziglang/zig/releases/download/0.17.1/$ZIG_PKG"
+    MIRROR_URL="https://gh-proxy.com/https://github.com/ziglang/zig/releases/download/$ZIG_VER/$ZIG_PKG"
+    OFFICIAL_URL="https://ziglang.org/download/$ZIG_VER/$ZIG_PKG"
+    if ! curl -fLs --retry 2 --max-time 300 -o "$BASE/$ZIG_PKG" "$MIRROR_URL" 2>/dev/null; then
+      echo "    gh-proxy 无预编译包（404），降级 ziglang.org 官方源"
+      curl -fL --retry 3 --max-time 600 -o "$BASE/$ZIG_PKG" "$OFFICIAL_URL"
+    fi
     mkdir -p "$BASE/zig-root"
     tar -xf "$BASE/$ZIG_PKG" -C "$BASE/zig-root" --strip-components=1
   fi

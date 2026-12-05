@@ -558,4 +558,25 @@ if [ -f "$UNICODE_SRC" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- UAX #29 分段计数
+echo "=> 27. str.grapheme_count / str.word_count（UAX #29 分段）"
+SEG_SRC="$ROOT/examples/str_unicode_segments_showcase.lux"
+if [ -f "$SEG_SRC" ]; then
+    SEG_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$SEG_SRC" --main answer --emit-only 2>/dev/null)
+    SEG_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$SEG_SRC" --main answer --out "$OUT/str_unicode_segments" 2>/dev/null | tail -1)
+    SEG_G_DECL=$(printf '%s' "$SEG_EMIT" | grep -c 'func.func private @lume_str_grapheme_count' || true)
+    SEG_W_DECL=$(printf '%s' "$SEG_EMIT" | grep -c 'func.func private @lume_str_word_count' || true)
+    SEG_G_CALLS=$(printf '%s' "$SEG_EMIT" | grep -c 'func.call @lume_str_grapheme_count' || true)
+    SEG_W_CALLS=$(printf '%s' "$SEG_EMIT" | grep -c 'func.call @lume_str_word_count' || true)
+    if [ "$SEG_VAL" = "17" ] && [ "$SEG_G_DECL" -ge 1 ] && [ "$SEG_W_DECL" -ge 1 ] &&
+       [ "$SEG_G_CALLS" -ge 2 ] && [ "$SEG_W_CALLS" -ge 2 ]; then
+        echo "   [PASS] UAX #29 分段计数 (结果=17, grapheme 2 次 / word 2 次调用, 声明已生成)"
+    else
+        echo "   [FAIL] 分段计数异常: value='$SEG_VAL' g_decl=$SEG_G_DECL w_decl=$SEG_W_DECL g_calls=$SEG_G_CALLS w_calls=$SEG_W_CALLS" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

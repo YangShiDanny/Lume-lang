@@ -28,6 +28,9 @@ object StrBuiltins {
         "hash" to Spec("lume_str_hash", 2, "i64"),
         "bytesum" to Spec("lume_str_bytesum", 1, "i64"),
         "utf8_count" to Spec("lume_str_utf8_count", 1, "i64"),
+        // UAX #29 分段计数：grapheme_count 计可见字符（组合序列/emoji 算 1），word_count 计词边界段（含空白段）。
+        "grapheme_count" to Spec("lume_str_grapheme_count", 1, "i64"),
+        "word_count" to Spec("lume_str_word_count", 1, "i64"),
         // ASCII 大小写转换：runtime 拷贝到静态轮换 buffer 后原地转换，返回 NUL 结尾指针。
         "to_lower" to Spec("lume_str_to_lower", 1, "str", "!llvm.ptr"),
         "to_upper" to Spec("lume_str_to_upper", 1, "str", "!llvm.ptr"),
@@ -48,6 +51,7 @@ object StrBuiltins {
                 val args = when (spec.symbol) {
                     "lume_str_hash" -> "!llvm.ptr, i64, i64"
                     "lume_str_bytesum", "lume_str_utf8_count",
+                    "lume_str_grapheme_count", "lume_str_word_count",
                     "lume_str_to_lower", "lume_str_to_upper" -> "!llvm.ptr, i64"
                     else -> "!llvm.ptr, i64, !llvm.ptr, i64"
                 }

@@ -13,8 +13,23 @@ mkdir -p "$BASE" "$LIBDIR"
 
 echo "==> 下载并解包 LLVM-23 apt 库（libllvm23 / libmlir-23 / libmlir-23-dev）"
 cd "$BASE"
+# 先试硬编码版本；若镜像已清理，从目录列表里抓最新的同名包并逐个尝试。
+resolve_deb_url() {
+    pkg="$1"
+    fixed="$MIRROR/${pkg}_${VER}_amd64.deb"
+    if curl -sIL --max-time 20 -o /dev/null "$fixed" 2>/dev/null; then
+        echo "$fixed"; return 0
+    fi
+    latest=$(curl -sL --max-time 30 "$MIRROR/" 2>/dev/null \
+        | grep -oE "${pkg}_[^\"'>]+_amd64\.deb" | sort -u | tail -1)
+    if [ -n "$latest" ]; then echo "$MIRROR/$latest"; return 0; fi
+    echo "$fixed"  # 让 curl -f 报出可读错误
+}
 for pkg in libllvm23 libmlir-23 libmlir-23-dev; do
-    [ -s "$pkg.deb" ] || curl -fLs --retry 3 -o "$pkg.deb" "$MIRROR/${pkg}_${VER}_amd64.deb"
+    if [ ! -s "$pkg.deb" ]; then
+        url=$(resolve_deb_url "$pkg")
+        curl -fLs --retry 3 --max-time 300 -o "$pkg.deb" "$url"
+    fi
     if [ ! -d "extract-$pkg" ]; then
         mkdir -p "extract-$pkg"
         ( cd "extract-$pkg" && ar x "../$pkg.deb" )
@@ -38,9 +53,26 @@ done
 }
 
 # apt 版 libLLVM 依赖 Ubuntu 的 libedit/libz3/libxml2/libicu，CI runner 上未必齐全。
+# 候选 URL 按序探测，第一个 200 的下载；避免镜像清理旧版本导致 curl -f 直接 exit 22。
+# mirrors: USTC 优先，TUNA 兜底。
 ensure_ubuntu_dep() {
-    name="$1"; url="$2"; pattern="$3"
-    [ -s "$BASE/$name.deb" ] || curl -fLs --retry 3 -o "$BASE/$name.deb" "$url"
+    name="$1"; pattern="$2"; shift 2
+    urls=("$@")
+    if [ ! -s "$BASE/$name.deb" ]; then
+        got=0
+        for url in "${urls[@]}"; do
+            if curl -fLs --retry 2 --max-time 120 -o "$BASE/$name.deb.part" "$url" 2>/dev/null; then
+                mv -f "$BASE/$name.deb.part" "$BASE/$name.deb"
+                got=1
+                break
+            fi
+        done
+        rm -f "$BASE/$name.deb.part"
+        if [ "$got" -eq 0 ]; then
+            echo "WARN: $name 所有候选 URL 均下载失败，跳过（软依赖）" >&2
+            return 0
+        fi
+    fi
     if [ ! -d "$BASE/extract-$name" ]; then
         mkdir -p "$BASE/extract-$name"
         ( cd "$BASE/extract-$name" && ar x "../$name.deb" )
@@ -52,21 +84,27 @@ ensure_ubuntu_dep() {
         esac
     fi
     while IFS= read -r f; do
-        ln -sf "$f" "$LIBDIR/$(basename "$f")"
+        dest="$LIBDIR/$(basename "$f")"
+        [ -e "$dest" ] || [ -L "$dest" ] || ln -sf "$f" "$dest"
     done < <(find "$BASE/mlir-root/usr/lib" -name "$pattern" 2>/dev/null)
 }
-ensure_ubuntu_dep libedit2 \
-  'https://mirrors.ustc.edu.cn/ubuntu/pool/main/libe/libedit/libedit2_3.1-20230828-1build1_amd64.deb' \
-  'libedit.so.2'
-ensure_ubuntu_dep libz3-4 \
-  'https://mirrors.ustc.edu.cn/ubuntu/pool/universe/z/z3/libz3-4_4.13.3-1build1_amd64.deb' \
-  'libz3.so.4'
-ensure_ubuntu_dep libxml2 \
-  'https://mirrors.ustc.edu.cn/ubuntu/pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3_amd64.deb' \
-  'libxml2.so.2'
-ensure_ubuntu_dep libicu74 \
-  'https://mirrors.ustc.edu.cn/ubuntu/pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb' \
-  'libicu*.so.74'
+USTC='https://mirrors.ustc.edu.cn/ubuntu/pool'
+TUNA='https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool'
+ensure_ubuntu_dep libedit2 'libedit.so.2' \
+  "$USTC/main/libe/libedit/libedit2_3.1-20230828-1build1_amd64.deb" \
+  "$TUNA/main/libe/libedit/libedit2_3.1-20230828-1build1_amd64.deb"
+ensure_ubuntu_dep libz3-4 'libz3.so.4' \
+  "$USTC/universe/z/z3/libz3-4_4.13.3-1build1_amd64.deb" \
+  "$TUNA/universe/z/z3/libz3-4_4.13.3-1build1_amd64.deb"
+ensure_ubuntu_dep libxml2 'libxml2.so.2' \
+  "$USTC/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3_amd64.deb" \
+  "$TUNA/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3_amd64.deb"
+# libicu74 的 74.2-1ubuntu3.1 已被 USTC 清理，用现存 .2；两个镜像都列作候选。
+ensure_ubuntu_dep libicu74 'libicu*.so.74' \
+  "$USTC/main/i/icu/libicu74_74.2-1ubuntu3.2_amd64.deb" \
+  "$TUNA/main/i/icu/libicu74_74.2-1ubuntu3.2_amd64.deb" \
+  "$USTC/main/i/icu/libicu74_74.2-1ubuntu3_amd64.deb" \
+  "$TUNA/main/i/icu/libicu74_74.2-1ubuntu3_amd64.deb"
 
 echo "CAPI 静态库目录: $LIBDIR"
 ls "$LIBDIR"/libMLIRCAPI*.a | head -5

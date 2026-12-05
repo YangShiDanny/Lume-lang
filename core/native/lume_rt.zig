@@ -444,6 +444,14 @@ extern "c" fn lume_sz_utf8_count_best(
     text: [*]const u8, length: usize, count: *usize,
     capabilities: SzCapability, stream: ?*anyopaque,
 ) c_int;
+extern "c" fn lume_sz_utf8_graphemes_count_best(
+    text: [*]const u8, length: usize, count: *usize,
+    capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
+extern "c" fn lume_sz_utf8_wordbreaks_count_best(
+    text: [*]const u8, length: usize, count: *usize,
+    capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
 extern "c" fn lume_sz_utf8_iequal_best(
     a: [*]const u8, a_length: usize, b: [*]const u8, b_length: usize,
     equal: *SzBool, capabilities: SzCapability, stream: ?*anyopaque,
@@ -566,6 +574,22 @@ export fn lume_str_bytesum(text: [*]const u8, text_len: usize) u64 {
 export fn lume_str_utf8_count(text: [*]const u8, text_len: usize) i64 {
     var count: usize = 0;
     const status = lume_sz_utf8_count_best(text, text_len, &count, str_caps, null);
+    return if (strOk(status)) @intCast(count) else -1;
+}
+
+/// UAX #29 字素簇计数：组合序列（如 e + 组合重音）与 emoji 各算 1 个可见字符。
+export fn lume_str_grapheme_count(text: [*]const u8, text_len: usize) i64 {
+    if (text_len == 0) return 0;
+    var count: usize = 0;
+    const status = lume_sz_utf8_graphemes_count_best(text, text_len, &count, str_caps, null);
+    return if (strOk(status)) @intCast(count) else -1;
+}
+
+/// UAX #29 词边界段数：空白也是一个段，所以 "hello world" = 3。
+export fn lume_str_word_count(text: [*]const u8, text_len: usize) i64 {
+    if (text_len == 0) return 0;
+    var count: usize = 0;
+    const status = lume_sz_utf8_wordbreaks_count_best(text, text_len, &count, str_caps, null);
     return if (strOk(status)) @intCast(count) else -1;
 }
 

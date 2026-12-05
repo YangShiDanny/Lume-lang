@@ -18,9 +18,25 @@ $libDir = Join-Path $llvmDir 'lib'
 
 $zig = if ($env:LUME_ZIG) { $env:LUME_ZIG } else { Join-Path $Base 'zig-root\zig.exe' }
 if (-not (Test-Path $zig)) {
-    Write-Host '==> 下载 Zig 0.17.1 (Windows x64)'
-    $zip = Join-Path $Base 'zig-x86_64-windows-0.17.1.zip'
-    Invoke-WebRequest -Uri 'https://gh-proxy.com/https://github.com/ziglang/zig/releases/download/0.17.1/zig-x86_64-windows-0.17.1.zip' -OutFile $zip
+    # Zig 0.17.1 已从 GitHub 迁到 Codeberg，release 页无预编译包；
+    # 预编译包只在 ziglang.org/download。优先 gh-proxy，404 时降级官方源。
+    $zigVer = '0.17.1'
+    Write-Host "==> 下载 Zig $zigVer (Windows x64)"
+    $zipName = "zig-x86_64-windows-$zigVer.zip"
+    $zip = Join-Path $Base $zipName
+    $mirror = "https://gh-proxy.com/https://github.com/ziglang/zig/releases/download/$zigVer/$zipName"
+    $official = "https://ziglang.org/download/$zigVer/$zipName"
+    $downloaded = $false
+    try {
+        Invoke-WebRequest -Uri $mirror -OutFile $zip -ErrorAction Stop
+        $downloaded = $true
+    } catch {
+        Write-Host '    gh-proxy 无预编译包（404），降级 ziglang.org 官方源'
+        Remove-Item -Path $zip -ErrorAction SilentlyContinue
+    }
+    if (-not $downloaded) {
+        Invoke-WebRequest -Uri $official -OutFile $zip -ErrorAction Stop
+    }
     Expand-Archive -Path $zip -DestinationPath (Join-Path $Base 'zig-root') -Force
     $zig = Get-ChildItem -Path (Join-Path $Base 'zig-root') -Filter zig.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
 }

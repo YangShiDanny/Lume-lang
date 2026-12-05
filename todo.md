@@ -73,6 +73,7 @@
 - [x] **SLEEF 语言层内建 `array.sin/cos/exp/log/sqrt`**：`ArrayBuiltins.mathOp` 识别单 `Array<f64>` 参数，Semantics 做类型检查并登记 builtin effect；emitter 用 `memref.extract_aligned_pointer_as_index` + `llvm.inttoptr` 把连续 buffer 同时作 src/dst 传给 `lume_math_*_batch8`，原地写回零分配（runtime 自动 AVX-512/AVX2/libm 回落）。`examples/array_math_showcase.lux` 返回 5，固化进 `verify.sh` 第 19 组；`docs/syntax.md` 同步
 - [x] **数组热路径下沉 Zig：`array.dot(a, b)`**：Zig runtime 导出 `lume_array_dot_i64`（4 路 i64 SIMD 乘加 + 尾部标量）与 `lume_array_dot_selftest`；emitter 用与 SLEEF 相同的 buffer 指针提取链路调用 runtime，跳过 linalg 的标量降级。Semantics 限定两个等长 `Array<i64>`，emitter 编译期检查静态长度。`examples/array_dot_showcase.lux`=198，固化进 `verify.sh` 第 23 组；JVM/native 绑定 + `--runtime-info --json` 的 `array_dot_selftest` 字段同步，ffi/cinterop 头文件补声明
 - [x] **zerolog 结构化日志增强**：① Zig runtime 新增 `lume_log_structured` + `lume_log_set_callback_ex`，字段用二进制 TLV（str/i64/f64/bool），热路径只 memcpy；② `lume_log_set_level` / `lume_log_set_sampling` 在生产者侧过滤，`lume_log_filtered_count()` 与环满 `dropped` 分开统计；③ `LogFields.kt` 放 commonMain，JVM（Panama upcall 解析 TLV 填 `LogEvent.fields`）与 Native（cinterop `staticCFunction` 回调）输出对齐。`tools/verify-log.sh` 6/6（TLV 往返、级别过滤、采样位置、旧回调兼容），固化进 `verify.sh` 第 24 组
+- [x] **UAX #29 分段计数 `str.grapheme_count` / `str.word_count`**：StringZilla `utf8_graphemes/serial.h` + `utf8_wordbreaks/serial.h`（header-only，shim 产物 ~91KB），按字节长度临时分配 lengths 数组后只返回计数；Zig runtime 导出 `lume_str_grapheme_count` / `lume_str_word_count`；前端复用 `StrBuiltins` 单参数 i64 spec + `emitStrCall` 通用路径。grapheme 把组合序列/ZWJ emoji 算 1（`"👨‍👩‍👧‍👦"`=1 vs utf8 码点=7），word 含空白段（`"hello world"`=3）。`examples/str_unicode_segments_showcase.lux`=17，固化进 `verify.sh` 第 27 组；ffi/cinterop 头文件 + 文档同步
 - [x] **Unicode 大小写无关比较 `str.iequal`**：StringZilla `utf8_uncased/serial.h` 的 `sz_utf8_uncased_order_serial`（header-only，产物仅 +48KB）经 shim `lume_sz_utf8_iequal_best` → Zig `lume_str_iequal` → 前端 `StrBuiltins` 通用双字符串 spec；语义/emitter 全走既有 str 内建分支，无需单独类型检查。覆盖 ASCII（`HELLO/hello`）与 Latin-1（`Ä/ä`）一对一 fold；`ß↔SS` 这类一对多折叠长度变化不支持，已在文档标注。`examples/str_unicode_showcase.lux`=4，固化进 `verify.sh` 第 26 组；ffi/cinterop 头文件同步
 - [x] **GPU 阶段 2：前端自动 PTX codegen（离线）**：emitter 对 `@gpu.kernel` 额外发独立 `gpu.module @lume_gpu_kernels { gpu.func @lume_kernel(%out: memref<1xi64>, %p0..%p3: i64) kernel { ... } }`（只支持 i64 参数/返回，与阶段 1 ABI 对齐）；`GpuPtx.kt` 用本地 MLIR 23 工具链 `mlir-opt --convert-gpu-to-nvvm` → `--convert-nvvm-to-llvm` → 拆 `gpu.module` 包裹（否则 translate 只产空 IR）→ `mlir-translate --mlir-to-llvmir` → `llc -mtriple=nvptx64-nvidia-cuda` 得 PTX。CLI 加 `--dump-gpu-module` / `--dump-ptx`；`tools/verify-gpu-codegen.sh` 3/3（module 结构 + PTX 标记 + CPU 回落 42）。**PTX 自动注册/launch 推到阶段 3**：阶段 2 设备签名 9 参数（memref 展开）与阶段 1 launch ABI 5 参数不一致，v0.1 默认仍 CPU 回落；详见 `docs/gpu-codegen-plan.md`
 
@@ -85,7 +86,7 @@
 - [ ] **StringZilla SIMD dispatch 链接**：vendor 里的 AVX2/AVX-512 内核已内置，但静态库在当前 10MB `/tmp` 与链接器内存限制下会被打爆；当前先走稳定的 header-only serial/SWAR shim
 - [ ] **StringZilla GPU 批量 API**：源码已 vendor 且许可证已打包，但 CUDA/HIP/Metal 内核面向 `strs.*` 批量 tape 操作；评估见 docs/stringzilla-gpu.md，尚未接入 Lume 内建
 - [ ] **字符串长度追踪**：字面量直接用全局数组长度，普通 `str` 值靠 `lume_str_len`（依赖 NUL 结尾）；计划给 `str` 类型携带显式长度元数据
-- [ ] **Unicode 字符操作（剩余）**：`str.iequal` 已接入 StringZilla `utf8_uncased order`（见已完成区）；`graphemes / wordbreaks / norm / sentences` 与真正的一对多 case folding（`ß↔SS`）仍未暴露。后者需 StringZilla fold 内核产出新字节串（长度可变），与当前「长度不变」的 uncased order 是不同 ABI
+- [ ] **Unicode 字符操作（剩余）**：`str.iequal`（uncased order）、`str.grapheme_count` / `str.word_count`（UAX #29 分段计数）已接入（见已完成区）；`norm / sentences` 与真正的一对多 case folding（`ß↔SS`）仍未暴露。后者需 StringZilla fold 内核产出新字节串（长度可变），与当前「长度不变」的 uncased order 是不同 ABI
 - [ ] **StringZilla 批量字符串 API**：`strings_to_tape` / `sort` / `intersect` / `levenshtein` 引擎尚未做成 Lume 侧集合操作
 - [ ] **StringZilla SIMD dispatch 后重跑基准**：启用 AVX2/AVX-512 后 `find` 预期追平 glibc；另补 Panama FFI 调用开销测量，分离算法吞吐与 FFI 边界成本
 
@@ -175,6 +176,7 @@ bash tools/verify-bounds-runtime.sh                   # 越界 abort 运行时�
 bash tools/verify-gpu-dispatch.sh                     # GPU 阶段 1：PTX 注册/诊断/回落，4/4
 bash tools/verify-gpu-codegen.sh                      # GPU 阶段 2：独立 gpu.module -> 离线 PTX -> CPU 回落，3/3
 EXPECTED=4 bash tools/verify.sh examples/str_unicode_showcase.lux # Unicode str.iequal（Ä/ä 一对一 fold）
+EXPECTED=17 bash tools/verify.sh examples/str_unicode_segments_showcase.lux # UAX #29 分段计数
 bash tools/bench-stringzilla.sh                       # StringZilla 吞吐基准
 java --enable-native-access=ALL-UNNAMED -Xmx512m -cp \
   "$HOME/WorkBuddy/tmp/LumeLang/lumec.jar" \
