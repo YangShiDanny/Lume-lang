@@ -27,6 +27,8 @@
 #include "stringzilla/find.h"
 #include "stringzilla/hash.h"
 #include "stringzilla/utf8_runes.h"
+/* Unicode 大小写无关比较：serial scaffolding 只引入 utf8_runes/fold 子集，编译产物 ~48KB。 */
+#include "stringzilla/utf8_uncased/serial.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define LUME_SZ_EXPORT __attribute__((visibility("default")))
@@ -96,4 +98,19 @@ LUME_SZ_EXPORT sz_status_t lume_sz_utf8_count_best(
     sz_capability_t capabilities, sz_stream_t stream) {
     (void)capabilities;
     return sz_utf8_count_serial(text, length, count, stream);
+}
+
+/**
+ * Unicode 大小写无关比较（zerolog 之外的第二个 UTF-8 能力）。
+ * 用 StringZilla 的 uncased order：按 Unicode fold 语义逐码点比较。
+ * 注意不改变字符串长度——像 ß <-> SS 这种一对多折叠不在 uncased order 覆盖范围。
+ */
+LUME_SZ_EXPORT sz_status_t lume_sz_utf8_iequal_best(
+    sz_cptr_t a, sz_size_t a_length, sz_cptr_t b, sz_size_t b_length,
+    sz_bool_t *equal, sz_capability_t capabilities, sz_stream_t stream) {
+    (void)capabilities;
+    sz_ordering_t ordering = sz_greater_k;
+    sz_status_t status = sz_utf8_uncased_order_serial(a, a_length, b, b_length, &ordering, stream);
+    *equal = (status == sz_success_k && ordering == sz_equal_k) ? sz_true_k : sz_false_k;
+    return status;
 }

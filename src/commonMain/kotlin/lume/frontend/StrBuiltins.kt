@@ -20,6 +20,8 @@ object StrBuiltins {
         "rfind" to Spec("lume_str_rfind", 2, "i64"),
         "count" to Spec("lume_str_count", 2, "i64"),
         "equal" to Spec("lume_str_equal", 2, "bool", "i32"),
+        // Unicode 大小写无关比较：StringZilla utf8_uncased order，走同一套双字符串参数 ABI。
+        "iequal" to Spec("lume_str_iequal", 2, "bool", "i32"),
         "compare" to Spec("lume_str_compare", 2, "i64", "i32"),
         "starts_with" to Spec("lume_str_starts_with", 2, "bool", "i32"),
         "ends_with" to Spec("lume_str_ends_with", 2, "bool", "i32"),

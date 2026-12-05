@@ -86,6 +86,7 @@ int64_t lume_str_rfind(const char *hay, size_t hay_len, const char *needle, size
 int64_t lume_str_find_byte(const char *hay, size_t hay_len, unsigned char byte);
 int64_t lume_str_count(const char *hay, size_t hay_len, const char *needle, size_t needle_len);
 int32_t lume_str_equal(const char *a, size_t a_len, const char *b, size_t b_len);
+int32_t lume_str_iequal(const char *a, size_t a_len, const char *b, size_t b_len);
 int32_t lume_str_compare(const char *a, size_t a_len, const char *b, size_t b_len);
 uint64_t lume_str_hash(const char *text, size_t length, uint64_t seed);
 uint64_t lume_str_bytesum(const char *text, size_t length);

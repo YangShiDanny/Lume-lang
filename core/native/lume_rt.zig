@@ -444,6 +444,10 @@ extern "c" fn lume_sz_utf8_count_best(
     text: [*]const u8, length: usize, count: *usize,
     capabilities: SzCapability, stream: ?*anyopaque,
 ) c_int;
+extern "c" fn lume_sz_utf8_iequal_best(
+    a: [*]const u8, a_length: usize, b: [*]const u8, b_length: usize,
+    equal: *SzBool, capabilities: SzCapability, stream: ?*anyopaque,
+) c_int;
 
 var str_caps: SzCapability = 0;
 var str_version_buf: [32]u8 = undefined;
@@ -509,6 +513,17 @@ export fn lume_str_equal(a: [*]const u8, a_len: usize, b: [*]const u8, b_len: us
     if (a_len == 0) return 1;
     var equal: SzBool = 0;
     const status = lume_sz_equal_best(a, b, a_len, &equal, str_caps, null);
+    return if (strOk(status) and equal != 0) 1 else 0;
+}
+
+/// Unicode 大小写无关比较：走 StringZilla uncased order（按 Unicode fold 逐码点比较）。
+/// 长度可不同（如 "HELLO" vs "hello" 都是 5；"Ä" vs "ä" 字节数相同）；
+/// ß↔SS 这类一对多折叠不改变长度，不在 uncased order 覆盖范围。
+export fn lume_str_iequal(a: [*]const u8, a_len: usize, b: [*]const u8, b_len: usize) c_int {
+    if (a_len == 0 and b_len == 0) return 1;
+    if (a_len == 0 or b_len == 0) return 0;
+    var equal: SzBool = 0;
+    const status = lume_sz_utf8_iequal_best(a, a_len, b, b_len, &equal, str_caps, null);
     return if (strOk(status) and equal != 0) 1 else 0;
 }
 

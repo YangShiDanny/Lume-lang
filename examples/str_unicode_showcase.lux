@@ -1,0 +1,23 @@
+# Unicode 大小写无关比较（StringZilla utf8_uncased order）。
+# iequal 返回 bool，按字节长度传给 runtime；ASCII 与 Latin-1 扩展都按 Unicode fold 比较。
+# 四个断言各 +1，其中第三个刻意取反覆盖 false 分支，合计 4。
+
+answer = () -> (r: i64):
+    a = if str.iequal("HELLO", "hello"):
+        1
+    else:
+        0
+    b = if str.iequal("Ä", "ä"):
+        1
+    else:
+        0
+    c = if str.iequal("abc", "abd"):
+        0
+    else:
+        1
+    d = if str.iequal("Lume", "LUME"):
+        1
+    else:
+        0
+    r = a + b + c + d
+    r

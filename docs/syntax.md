@@ -542,7 +542,8 @@ putchar = (c: i64) -> (r: i64)
 pos   = str.find("hello lume", "lume")      # 首次出现，未找到 -1
 last  = str.rfind("abcabc", "abc")          # 最后一次出现
 times = str.count("banana", "ana")          # 计数允许重叠
-same  = str.equal("lume", "lume")           # bool
+same  = str.equal("lume", "lume")           # bool（字节精确）
+isame = str.iequal("Ä", "ä")                # bool（Unicode 大小写无关）
 ord   = str.compare("abc", "abd")           # -1 / 0 / 1
 pre   = str.starts_with("hello lume", "hello")  # bool
 suf   = str.ends_with("hello lume", "lume")     # bool
@@ -553,7 +554,8 @@ lower = str.to_lower("HeLLo")               # ASCII 小写 -> "hello"
 upper = str.to_upper("HeLLo")               # ASCII 大写 -> "HELLO"
 ```
 
-- 偏移/长度按**字节**计，返回 `i64`；`equal / starts_with / ends_with` 返回 `bool`，`compare` 返回 `i64`。空前缀/后缀视为匹配，长于文本时返回 `false`。
+- 偏移/长度按**字节**计，返回 `i64`；`equal / iequal / starts_with / ends_with` 返回 `bool`，`compare` 返回 `i64`。空前缀/后缀视为匹配，长于文本时返回 `false`。
+- `iequal` 用 StringZilla 的 `utf8_uncased order` 做 Unicode 大小写无关比较（ASCII `A-Z/a-z` 与 Latin-1 扩展如 `Ä/ä` 都按 Unicode fold 逐码点比较）。它**不改变字符串长度**，因此 `ß ↔ SS` 这类一对多折叠不在覆盖范围；需要真折叠时仍用 `to_lower/to_upper` 的 ASCII 版或后续 Unicode fold 内建。
 - `str` 内建只接受 `str` 类型参数；字符串字面量直接用全局数组长度，其他 `str` 值通过 `@lume_str_len` 取长度。
 - `to_lower/to_upper` 只做 ASCII（`A-Z/a-z`）转换；运行时把输入拷贝到 4 个轮换静态 buffer 后原地转换，返回指针仅在下一次转换前有效（非线程安全，与 `lume_rt_error` 同约定）。Unicode 大小写折叠仍是 WIP。
 - 实现位于 `core/native/lume_rt.zig`（`lume_str_*` C ABI）、`core/native/lume_stringzilla_shim.c`（StringZilla header-only serial/SWAR 内核）与 `core/native/vendor/stringzilla/`（v6 源码，含 SIMD dispatch）。

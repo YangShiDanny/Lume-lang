@@ -540,4 +540,22 @@ if [ -f "$ROOT/tools/verify-gpu-codegen.sh" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- Unicode 大小写无关比较
+echo "=> 26. str.iequal（StringZilla utf8_uncased order）"
+UNICODE_SRC="$ROOT/examples/str_unicode_showcase.lux"
+if [ -f "$UNICODE_SRC" ]; then
+    UNICODE_EMIT=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$UNICODE_SRC" --main answer --emit-only 2>/dev/null)
+    UNICODE_VAL=$(java "${JAVA_OPTS[@]}" -cp "$JAR" lume.frontend.LumeCliKt \
+        "$UNICODE_SRC" --main answer --out "$OUT/str_unicode" 2>/dev/null | tail -1)
+    UNICODE_DECL=$(printf '%s' "$UNICODE_EMIT" | grep -c 'func.func private @lume_str_iequal' || true)
+    UNICODE_CALLS=$(printf '%s' "$UNICODE_EMIT" | grep -c 'func.call @lume_str_iequal' || true)
+    if [ "$UNICODE_VAL" = "4" ] && [ "$UNICODE_DECL" -ge 1 ] && [ "$UNICODE_CALLS" -ge 4 ]; then
+        echo "   [PASS] str.iequal (结果=4, 4 次调用, runtime 声明已生成)"
+    else
+        echo "   [FAIL] str.iequal 异常: value='$UNICODE_VAL' decl=$UNICODE_DECL calls=$UNICODE_CALLS" >&2
+        exit 1
+    fi
+fi
+
 echo "=> 全部边界断言通过"

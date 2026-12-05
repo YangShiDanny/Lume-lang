@@ -27,7 +27,7 @@ Lume 的 JVM 版与 Kotlin/Native 版都通过同一套 C ABI 调用 Zig 原生�
 | 数学 | `lume_math_{sin,cos,tan,exp,log,sqrt,pow}_exact` 及 `_fast` / `_batch` | exact 走系统 libm；fast 走 LLVM 内建，约 1 ULP；batch 为显式 4 路 |
 | 数学（SLEEF 扩展面） | `lume_math_{sin,cos,exp,log,sqrt}_batch8` / `lume_math_backend` / `lume_math_sleef_ready` / `lume_math_sleef_selftest` | 8×f64 批量，AVX-512 优先、AVX2 次之；动态加载 vendor 库，缺库或无 SIMD 时标量回落；旧 runtime 缺符号时宿主按 `none` 处理 |
 | 数组热路径（扩展面） | `lume_array_dot_i64` / `lume_array_dot_selftest` | 4 路 i64 SIMD 点积；两输入 buffer 各至少 `n` 个元素，只读；旧 runtime 缺符号时前端不应生成该调用 |
-| 字符串 | `lume_str_find/rfind/count/equal/compare/starts_with/ends_with/hash/bytesum/utf8_count/lower_ascii/upper_ascii/to_lower/to_upper/len/caps/version` | 长度显式传入，不依赖 NUL；未找到返回 `-1`（i64）；`starts_with/ends_with` 空模式返回 1、超长返回 0 |
+| 字符串 | `lume_str_find/rfind/count/equal/iequal/compare/starts_with/ends_with/hash/bytesum/utf8_count/lower_ascii/upper_ascii/to_lower/to_upper/len/caps/version` | 长度显式传入，不依赖 NUL；未找到返回 `-1`（i64）；`starts_with/ends_with` 空模式返回 1、超长返回 0；`iequal` 走 StringZilla `utf8_uncased order`，长度不变的一对一 Unicode fold（`Ä/ä`），不支持 `ß↔SS` 这种一对多折叠 |
 | 日志 | `lume_log_set_callback` / `lume_log` / `lume_log_dropped_count` | 热路径只编码不格式化；回调在后台线程；环满丢事件并计数 |
 | 日志（结构化扩展面） | `lume_log_set_callback_ex` / `lume_log_structured` / `lume_log_filtered_count` / `lume_log_set_level` / `lume_log_set_sampling` | 字段用二进制 TLV；级别过滤与采样在生产者侧完成，与环满丢弃分开计数；旧回调仍兼容 |
 | GPU | `lume_gpu_backend_count/kind/name/active_backend/register_kernel/launch_i64` | CUDA → oneAPI → Vulkan 探测；无库回落到 CPU kernel |
